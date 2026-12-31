@@ -11,6 +11,9 @@
         _rotationDegrees = 0;
         _mirrored = NO;
         _fitMode = VCamFitModeAspectFill;
+        _zoomScale = 1.0;
+        _offsetX = 0.0;
+        _offsetY = 0.0;
         _overlayVisible = YES;
         _updatedAt = 0;
     }
@@ -18,16 +21,20 @@
 }
 @end
 
-static void VCamEnsureDirectory(NSString *dir) {
-    if (dir.length == 0) return;
+static BOOL VCamEnsureDirectory(NSString *dir) {
+    if (dir.length == 0) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:dir]) {
-        [fm createDirectoryAtPath:dir
-      withIntermediateDirectories:YES
-                       attributes:@{NSFilePosixPermissions: @(0755)}
-                            error:nil];
+        NSError *err = nil;
+        if (![fm createDirectoryAtPath:dir
+           withIntermediateDirectories:YES
+                            attributes:@{NSFilePosixPermissions: @(0755)}
+                                 error:&err]) {
+            return NO;
+        }
     }
     chmod(dir.UTF8String, 0755);
+    return YES;
 }
 
 NSString *VCamGetJBRoot(void) {
@@ -52,7 +59,6 @@ NSString *VCamGetJBRoot(void) {
                 return;
             }
         }
-        // Fallback probe for companion app or non-dylib contexts
         NSString *appPath = NSBundle.mainBundle.bundlePath;
         NSRange jbRange = [appPath rangeOfString:@".jbroot-"];
         if (jbRange.location != NSNotFound) {
@@ -75,12 +81,15 @@ NSString *VCamGetJBRoot(void) {
 
 NSString *VCamGlobalDirectory(void) {
     NSString *jbroot = VCamGetJBRoot();
-    NSString *dir = nil;
-    if (jbroot.length > 0) {
-        dir = [jbroot stringByAppendingPathComponent:@"Library/Application Support/VCamHide"];
-    } else {
-        dir = @"/var/mobile/Library/Application Support/VCamHide";
-    }
+    NSString *dir = (jbroot.length > 0)
+        ? [jbroot stringByAppendingPathComponent:@"Library/Application Support/VCamHide"]
+        : @"/var/mobile/Library/Application Support/VCamHide";
+    VCamEnsureDirectory(dir);
+    return dir;
+}
+
+NSString *VCamFallbackGlobalDirectory(void) {
+    NSString *dir = @"/var/mobile/Library/Application Support/VCamHide";
     VCamEnsureDirectory(dir);
     return dir;
 }
@@ -116,6 +125,10 @@ static VCamConfig *VCamReadConfigFromDirectory(NSString *dir, BOOL isGlobal) {
     cfg.rotationDegrees = [dict[@"rotationDegrees"] integerValue];
     cfg.mirrored = [dict[@"mirrored"] boolValue];
     cfg.fitMode = (VCamFitMode)[dict[@"fitMode"] integerValue];
+    cfg.zoomScale = dict[@"zoomScale"] ? [dict[@"zoomScale"] doubleValue] : 1.0;
+    if (cfg.zoomScale < 0.2 || cfg.zoomScale > 5.0) cfg.zoomScale = 1.0;
+    cfg.offsetX = dict[@"offsetX"] ? [dict[@"offsetX"] doubleValue] : 0.0;
+    cfg.offsetY = dict[@"offsetY"] ? [dict[@"offsetY"] doubleValue] : 0.0;
     if (dict[@"overlayVisible"] != nil) {
         cfg.overlayVisible = [dict[@"overlayVisible"] boolValue];
     }
@@ -124,27 +137,41 @@ static VCamConfig *VCamReadConfigFromDirectory(NSString *dir, BOOL isGlobal) {
     return cfg;
 }
 
+VCamConfig *VCamLoadGlobalOnlyConfig(void) {
+    VCamConfig *g1 = VCamReadConfigFromDirectory(VCamGlobalDirectory(), YES);
+    VCamConfig *g2 = VCamReadConfigFromDirectory(VCamFallbackGlobalDirectory(), YES);
+    if (g1 && g2) return (g2.updatedAt > g1.updatedAt) ? g2 : g1;
+    if (g1) return g1;
+    if (g2) return g2;
+    VCamConfig *empty = [[VCamConfig alloc] init];
+    empty.isFromGlobal = YES;
+    return empty;
+}
+
 VCamConfig *VCamLoadEffectiveConfig(void) {
     VCamConfig *localCfg = VCamReadConfigFromDirectory(VCamLocalDirectory(), NO);
-    VCamConfig *globalCfg = VCamReadConfigFromDirectory(VCamGlobalDirectory(), YES);
+    VCamConfig *globalCfg = VCamLoadGlobalOnlyConfig();
 
-    if (localCfg && globalCfg) {
+    if (localCfg && globalCfg && globalCfg.updatedAt > 0) {
         return (globalCfg.updatedAt > localCfg.updatedAt) ? globalCfg : localCfg;
     }
-    if (localCfg) return localCfg;
-    if (globalCfg) return globalCfg;
-    return [[VCamConfig alloc] init];
+    if (localCfg && (localCfg.updatedAt > 0 || localCfg.mediaType != VCamMediaTypeNone)) return localCfg;
+    if (globalCfg && globalCfg.updatedAt > 0) return globalCfg;
+    return localCfg ?: (globalCfg ?: [[VCamConfig alloc] init]);
 }
 
 BOOL VCamSaveConfig(VCamConfig *config, NSString *directory) {
     if (!config || directory.length == 0) return NO;
-    VCamEnsureDirectory(directory);
+    if (!VCamEnsureDirectory(directory)) return NO;
 
     NSString *fileName = @"";
     if (config.mediaFilePath.length > 0) {
         fileName = config.mediaFilePath.lastPathComponent;
         chmod(config.mediaFilePath.UTF8String, 0644);
     }
+
+    NSTimeInterval ts = config.updatedAt > 0 ? config.updatedAt : NSDate.date.timeIntervalSince1970;
+    config.updatedAt = ts;
 
     NSDictionary *dict = @{
         @"enabled": @(config.enabled),
@@ -153,8 +180,11 @@ BOOL VCamSaveConfig(VCamConfig *config, NSString *directory) {
         @"rotationDegrees": @(config.rotationDegrees),
         @"mirrored": @(config.mirrored),
         @"fitMode": @(config.fitMode),
+        @"zoomScale": @(config.zoomScale),
+        @"offsetX": @(config.offsetX),
+        @"offsetY": @(config.offsetY),
         @"overlayVisible": @(config.overlayVisible),
-        @"updatedAt": @(NSDate.date.timeIntervalSince1970)
+        @"updatedAt": @(ts)
     };
 
     NSString *plistPath = [directory stringByAppendingPathComponent:@"config.plist"];
@@ -163,6 +193,53 @@ BOOL VCamSaveConfig(VCamConfig *config, NSString *directory) {
         chmod(plistPath.UTF8String, 0644);
     }
     return ok;
+}
+
+BOOL VCamSaveGlobalConfigAndMedia(VCamConfig *config, NSData *mediaData, NSString *sourceVideoPath, NSString *fileName) {
+    NSArray<NSString *> *dirs = @[VCamGlobalDirectory(), VCamFallbackGlobalDirectory()];
+    BOOL anySuccess = NO;
+    config.updatedAt = NSDate.date.timeIntervalSince1970;
+
+    for (NSString *dir in dirs) {
+        if (!VCamEnsureDirectory(dir)) continue;
+
+        if (mediaData || sourceVideoPath.length > 0) {
+            VCamClearMediaInDirectory(dir);
+            if (fileName.length > 0) {
+                NSString *dest = [dir stringByAppendingPathComponent:fileName];
+                if (mediaData) {
+                    if ([mediaData writeToFile:dest atomically:YES]) {
+                        chmod(dest.UTF8String, 0644);
+                        config.mediaFilePath = dest;
+                    }
+                } else if (sourceVideoPath.length > 0) {
+                    [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+                    if ([[NSFileManager defaultManager] copyItemAtPath:sourceVideoPath toPath:dest error:nil]) {
+                        chmod(dest.UTF8String, 0644);
+                        config.mediaFilePath = dest;
+                    }
+                }
+            }
+        } else if (config.mediaType == VCamMediaTypeNone) {
+            VCamClearMediaInDirectory(dir);
+            config.mediaFilePath = nil;
+        } else if (config.mediaFilePath.length > 0) {
+            NSString *existingName = config.mediaFilePath.lastPathComponent;
+            NSString *dest = [dir stringByAppendingPathComponent:existingName];
+            if (![dest isEqualToString:config.mediaFilePath] && ![[NSFileManager defaultManager] fileExistsAtPath:dest]) {
+                [[NSFileManager defaultManager] copyItemAtPath:config.mediaFilePath toPath:dest error:nil];
+                chmod(dest.UTF8String, 0644);
+            }
+            if ([[NSFileManager defaultManager] fileExistsAtPath:dest]) {
+                config.mediaFilePath = dest;
+            }
+        }
+
+        if (VCamSaveConfig(config, dir)) {
+            anySuccess = YES;
+        }
+    }
+    return anySuccess;
 }
 
 void VCamClearMediaInDirectory(NSString *directory) {

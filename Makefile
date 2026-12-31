@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = VCamHide
 
-VCamHide_FILES = Tweak.xm VCamShared.mm VCamEngine.mm VCamOverlay.mm
+VCamHide_FILES = Tweak.xm VCamShared.mm VCamSyncServer.mm VCamEngine.mm VCamOverlay.mm
 VCamHide_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -O3
 VCamHide_CCFLAGS = -std=c++17 -fobjc-arc -Wno-deprecated-declarations -O3
 VCamHide_FRAMEWORKS = UIKit Foundation AVFoundation CoreMedia CoreVideo CoreImage QuartzCore PhotosUI Photos UniformTypeIdentifiers

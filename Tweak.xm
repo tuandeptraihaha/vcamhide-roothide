@@ -7,6 +7,7 @@
 #import <os/lock.h>
 #import "VCamEngine.h"
 #import "VCamOverlay.h"
+#import "VCamSyncServer.h"
 
 // ============================================================================
 // 1. Dynamic hooking of AVCaptureVideoDataOutputSampleBufferDelegate
@@ -14,8 +15,10 @@
 
 static os_unfair_lock gDelegateHookLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSValue *> *gOriginalSampleBufferIMPs = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOriginalPickerIMPs = nil;
 
 typedef void (*CaptureSampleBufferIMP)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
+typedef void (*ImagePickerDidFinishIMP)(id, SEL, UIImagePickerController *, NSDictionary<UIImagePickerControllerInfoKey, id> *);
 
 static void VCamHookedDidOutputSampleBuffer(id self,
                                             SEL _cmd,
@@ -74,11 +77,104 @@ static void VCamInstallDelegateHookIfNeeded(id delegate) {
     os_unfair_lock_unlock(&gDelegateHookLock);
 }
 
+static void VCamHookedPickerDidFinish(id self,
+                                      SEL _cmd,
+                                      UIImagePickerController *picker,
+                                      NSDictionary<UIImagePickerControllerInfoKey, id> *info) {
+    ImagePickerDidFinishIMP origIMP = NULL;
+    Class cls = [self class];
+    os_unfair_lock_lock(&gDelegateHookLock);
+    while (cls && !origIMP) {
+        NSValue *val = gOriginalPickerIMPs[NSStringFromClass(cls)];
+        if (val) {
+            origIMP = (ImagePickerDidFinishIMP)[val pointerValue];
+            break;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+
+    if (!origIMP) return;
+
+    if (picker.sourceType == UIImagePickerControllerSourceTypeCamera && [[VCamEngine shared] isEnabled]) {
+        NSMutableDictionary *mutInfo = [info mutableCopy];
+        VCamConfig *cfg = [[VCamEngine shared] activeConfig];
+        if (cfg.mediaType == VCamMediaTypeImage) {
+            UIImage *fakeImg = [[VCamEngine shared] currentUIImage];
+            if (fakeImg) {
+                mutInfo[UIImagePickerControllerOriginalImage] = fakeImg;
+                mutInfo[UIImagePickerControllerEditedImage] = fakeImg;
+                origIMP(self, _cmd, picker, mutInfo);
+                return;
+            }
+        } else if (cfg.mediaType == VCamMediaTypeVideo && cfg.mediaFilePath.length > 0) {
+            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:cfg.mediaFilePath.lastPathComponent];
+            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+            if ([[NSFileManager defaultManager] copyItemAtPath:cfg.mediaFilePath toPath:tmpPath error:nil]) {
+                mutInfo[UIImagePickerControllerMediaURL] = [NSURL fileURLWithPath:tmpPath];
+                origIMP(self, _cmd, picker, mutInfo);
+                return;
+            }
+        }
+    }
+    origIMP(self, _cmd, picker, info);
+}
+
+static void VCamInstallPickerHookIfNeeded(id delegate) {
+    if (!delegate) return;
+    SEL sel = @selector(imagePickerController:didFinishPickingMediaWithInfo:);
+    if (![delegate respondsToSelector:sel]) return;
+
+    Class cls = [delegate class];
+    NSString *clsName = NSStringFromClass(cls);
+    if (!clsName) return;
+
+    os_unfair_lock_lock(&gDelegateHookLock);
+    if (!gOriginalPickerIMPs) {
+        gOriginalPickerIMPs = [NSMutableDictionary dictionary];
+    }
+    if (!gOriginalPickerIMPs[clsName]) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            IMP orig = method_getImplementation(m);
+            if (orig != (IMP)VCamHookedPickerDidFinish) {
+                gOriginalPickerIMPs[clsName] = [NSValue valueWithPointer:(const void *)orig];
+                class_replaceMethod(cls, sel, (IMP)VCamHookedPickerDidFinish, method_getTypeEncoding(m));
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+}
+
 %hook AVCaptureVideoDataOutput
 
 - (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)sampleBufferDelegate
                           queue:(dispatch_queue_t)sampleBufferCallbackQueue {
     VCamInstallDelegateHookIfNeeded(sampleBufferDelegate);
+    %orig;
+}
+
+%end
+
+%hook AVCaptureSession
+
+- (void)startRunning {
+    [[VCamEngine shared] syncAndReloadAsync];
+    for (AVCaptureOutput *out in self.outputs) {
+        if ([out isKindOfClass:[AVCaptureVideoDataOutput class]]) {
+            AVCaptureVideoDataOutput *vOut = (AVCaptureVideoDataOutput *)out;
+            VCamInstallDelegateHookIfNeeded(vOut.sampleBufferDelegate);
+        }
+    }
+    %orig;
+}
+
+%end
+
+%hook UIImagePickerController
+
+- (void)setDelegate:(id<UINavigationControllerDelegate, UIImagePickerControllerDelegate>)delegate {
+    VCamInstallPickerHookIfNeeded(delegate);
     %orig;
 }
 
@@ -275,7 +371,7 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 %end
 
 // ============================================================================
-// 4. Attach floating control button on app key UIWindow
+// 4. Attach floating control button on SpringBoard & app windows
 // ============================================================================
 
 %hook UIWindow
@@ -291,3 +387,40 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 }
 
 %end
+
+static void VCamDarwinBadgeCallback(CFNotificationCenterRef center,
+                                    void *observer,
+                                    CFNotificationName name,
+                                    const void *object,
+                                    CFDictionaryRef userInfo) {
+    [[VCamOverlayManager shared] refreshButtonBadge];
+}
+
+%ctor {
+    @autoreleasepool {
+        VCamStartSyncServerIfSpringBoard();
+        [VCamEngine shared];
+
+        NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        if ([bid isEqualToString:@"com.apple.springboard"]) {
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                            NULL,
+                                            VCamDarwinBadgeCallback,
+                                            CFSTR("com.vcamhide.configChanged"),
+                                            NULL,
+                                            CFNotificationSuspensionBehaviorDeliverImmediately);
+
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *note) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [[VCamOverlayManager shared] attachSpringBoardOverlayIfNeeded];
+                });
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[VCamOverlayManager shared] attachSpringBoardOverlayIfNeeded];
+            });
+        }
+    }
+}

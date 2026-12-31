@@ -16,6 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) VCamConfig *activeConfig;
 
 - (void)reloadConfig;
+- (void)syncAndReloadAsync;
 - (nullable CMSampleBufferRef)copyReplacedSampleBufferFromSampleBuffer:(CMSampleBufferRef)origBuffer CF_RETURNS_RETAINED;
 - (nullable CGImageRef)copyCurrentCGImageForSize:(CGSize)targetSize CF_RETURNS_RETAINED;
 - (nullable UIImage *)currentUIImage;

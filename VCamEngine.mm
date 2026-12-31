@@ -1,4 +1,5 @@
 #import "VCamEngine.h"
+#import "VCamSyncServer.h"
 #import <ImageIO/ImageIO.h>
 #import <os/lock.h>
 #import <math.h>
@@ -81,9 +82,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
                                             CFNotificationName name,
                                             const void *object,
                                             CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[VCamEngine shared] reloadConfig];
-    });
+    [[VCamEngine shared] syncAndReloadAsync];
 }
 
 @implementation VCamEngine {
@@ -139,6 +138,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
         [self reloadConfig];
+        [self syncAndReloadAsync];
     }
     return self;
 }
@@ -166,6 +166,22 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     VCamConfig *cfg = _config;
     os_unfair_lock_unlock(&_lock);
     return cfg;
+}
+
+- (void)syncAndReloadAsync {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL synced = VCamSyncFromServerToLocalIfNewer();
+        VCamConfig *latest = VCamLoadEffectiveConfig();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            os_unfair_lock_lock(&_lock);
+            NSTimeInterval curTs = _config ? _config.updatedAt : -1;
+            BOOL curEn = _config ? _config.enabled : NO;
+            os_unfair_lock_unlock(&_lock);
+            if (synced || latest.updatedAt != curTs || latest.enabled != curEn) {
+                [self reloadConfig];
+            }
+        });
+    });
 }
 
 - (void)reloadConfig {
@@ -296,7 +312,6 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         _videoLoopActive = YES;
         if (![self recreateReaderLocked]) return;
 
-        // Decode first frame immediately
         [self decodeNextFrameOnDecoderQueue];
 
         uint64_t intervalNs = (uint64_t)(NSEC_PER_SEC / fps);
@@ -341,7 +356,6 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
 - (CIImage *)transformImage:(CIImage *)img toSize:(CGSize)targetSize config:(VCamConfig *)cfg {
     if (!img || targetSize.width <= 0 || targetSize.height <= 0) return img;
 
-    // 1. User rotation (degrees clockwise visually -> CoreImage counter-clockwise radians)
     NSInteger deg = ((cfg.rotationDegrees % 360) + 360) % 360;
     if (deg != 0) {
         CGFloat rad = -(CGFloat)deg * M_PI / 180.0;
@@ -350,7 +364,6 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
     }
 
-    // 2. Mirror horizontally
     if (cfg.mirrored) {
         CGRect ext = img.extent;
         CGAffineTransform flip = CGAffineTransformMakeScale(-1.0, 1.0);
@@ -360,18 +373,19 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-newExt.origin.x, -newExt.origin.y)];
     }
 
-    // 3. Scale & center into targetSize
     CGRect srcExt = img.extent;
     if (srcExt.size.width <= 0 || srcExt.size.height <= 0) return img;
 
     CGFloat scaleX = targetSize.width / srcExt.size.width;
     CGFloat scaleY = targetSize.height / srcExt.size.height;
-    CGFloat scale = (cfg.fitMode == VCamFitModeAspectFit) ? MIN(scaleX, scaleY) : MAX(scaleX, scaleY);
+    CGFloat baseScale = (cfg.fitMode == VCamFitModeAspectFit) ? MIN(scaleX, scaleY) : MAX(scaleX, scaleY);
+    CGFloat zoom = (cfg.zoomScale >= 0.2 && cfg.zoomScale <= 5.0) ? cfg.zoomScale : 1.0;
+    CGFloat scale = baseScale * zoom;
 
     CGFloat scaledW = srcExt.size.width * scale;
     CGFloat scaledH = srcExt.size.height * scale;
-    CGFloat tx = (targetSize.width - scaledW) * 0.5;
-    CGFloat ty = (targetSize.height - scaledH) * 0.5;
+    CGFloat tx = (targetSize.width - scaledW) * 0.5 + cfg.offsetX * (targetSize.width * 0.5);
+    CGFloat ty = (targetSize.height - scaledH) * 0.5 + cfg.offsetY * (targetSize.height * 0.5);
 
     CGAffineTransform scaleTrans = CGAffineTransformMakeScale(scale, scale);
     img = [img imageByApplyingTransform:scaleTrans];

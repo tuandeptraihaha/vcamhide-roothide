@@ -1,8 +1,11 @@
 #import "MainViewController.h"
 #import "../VCamShared.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <math.h>
 
 @interface MainViewController () <PHPickerViewControllerDelegate>
 @end
@@ -13,7 +16,10 @@
     UISegmentedControl *_rotSeg;
     UISegmentedControl *_fitSeg;
     UILabel *_statusLabel;
+    UILabel *_zoomLabel;
+    UILabel *_offsetLabel;
     UIImageView *_previewView;
+    CIContext *_ciCtx;
     BOOL _pickingVideo;
 }
 
@@ -21,6 +27,7 @@
     [super viewDidLoad];
     self.title = @"VCamHide";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
+    _ciCtx = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -28,7 +35,7 @@
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 16;
+    stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [scroll addSubview:stack];
 
@@ -38,15 +45,15 @@
         [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
 
-        [stack.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:16],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-20],
+        [stack.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:14],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:18],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-18],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:-24],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-40]
+        [stack.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-36]
     ]];
 
     _statusLabel = [[UILabel alloc] init];
-    _statusLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    _statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     _statusLabel.textColor = [UIColor secondaryLabelColor];
     _statusLabel.numberOfLines = 0;
     [stack addArrangedSubview:_statusLabel];
@@ -56,7 +63,7 @@
     _previewView.contentMode = UIViewContentModeScaleAspectFit;
     _previewView.layer.cornerRadius = 14;
     _previewView.clipsToBounds = YES;
-    [_previewView.heightAnchor constraintEqualToConstant:210].active = YES;
+    [_previewView.heightAnchor constraintEqualToConstant:200].active = YES;
     [stack addArrangedSubview:_previewView];
 
     _enableSwitch = [[UISwitch alloc] init];
@@ -66,6 +73,9 @@
     [stack addArrangedSubview:[self buttonWithTitle:@"Chọn Hình Ảnh Áp Dụng" color:[UIColor systemBlueColor] action:@selector(pickImageTapped)]];
     [stack addArrangedSubview:[self buttonWithTitle:@"Chọn Video Áp Dụng (Lặp)" color:[UIColor systemIndigoColor] action:@selector(pickVideoTapped)]];
     [stack addArrangedSubview:[self buttonWithTitle:@"Xóa Media & Tắt Fake Camera" color:[UIColor systemRedColor] action:@selector(clearTapped)]];
+
+    [stack addArrangedSubview:[self buildZoomRow]];
+    [stack addArrangedSubview:[self buildPanPad]];
 
     _mirrorSwitch = [[UISwitch alloc] init];
     [_mirrorSwitch addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
@@ -83,11 +93,115 @@
     note.numberOfLines = 0;
     note.font = [UIFont systemFontOfSize:13];
     note.textColor = [UIColor secondaryLabelColor];
-    note.text = @"• Bật App mục tiêu trong RootHide (VarClean / AppList) để inject tweak.\n"
-                @"• Trong app đang mở camera, bạn cũng có thể bấm nút nổi VCam (hoặc chạm đúp 3 ngón) để chọn ảnh/video trực tiếp.";
+    note.text = @"• Nhớ bật inject cho app cần fake trong RootHide (VarClean / AppList).\n"
+                @"• Nút nổi VCam cũng hiện ở góc màn hình chính để bật/tắt, zoom +/- và di chuyển nhanh.";
     [stack addArrangedSubview:note];
 
     [self reloadUI];
+}
+
+- (UIView *)buildZoomRow {
+    UIView *box = [[UIView alloc] init];
+    box.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    box.layer.cornerRadius = 12;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = @"Thu phóng";
+    lbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _zoomLabel = [[UILabel alloc] init];
+    _zoomLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightSemibold];
+    _zoomLabel.textColor = [UIColor systemBlueColor];
+    _zoomLabel.textAlignment = NSTextAlignmentCenter;
+    _zoomLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIButton *minusBtn = [self miniButton:@"−" color:[UIColor systemGrayColor] action:@selector(zoomOutTapped)];
+    UIButton *plusBtn = [self miniButton:@"+" color:[UIColor systemBlueColor] action:@selector(zoomInTapped)];
+
+    [box addSubview:lbl];
+    [box addSubview:minusBtn];
+    [box addSubview:_zoomLabel];
+    [box addSubview:plusBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [box.heightAnchor constraintEqualToConstant:52],
+        [lbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
+        [lbl.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+
+        [plusBtn.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12],
+        [plusBtn.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+        [plusBtn.widthAnchor constraintEqualToConstant:44],
+        [plusBtn.heightAnchor constraintEqualToConstant:34],
+
+        [_zoomLabel.trailingAnchor constraintEqualToAnchor:plusBtn.leadingAnchor constant:-6],
+        [_zoomLabel.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+        [_zoomLabel.widthAnchor constraintEqualToConstant:52],
+
+        [minusBtn.trailingAnchor constraintEqualToAnchor:_zoomLabel.leadingAnchor constant:-6],
+        [minusBtn.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+        [minusBtn.widthAnchor constraintEqualToConstant:44],
+        [minusBtn.heightAnchor constraintEqualToConstant:34]
+    ]];
+    return box;
+}
+
+- (UIView *)buildPanPad {
+    UIView *box = [[UIView alloc] init];
+    box.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    box.layer.cornerRadius = 12;
+
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = @"Di chuyển khung hình";
+    lbl.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _offsetLabel = [[UILabel alloc] init];
+    _offsetLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    _offsetLabel.textColor = [UIColor secondaryLabelColor];
+    _offsetLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIButton *leftBtn  = [self miniButton:@"◀ Trái"  color:[UIColor systemGrayColor] action:@selector(moveLeftTapped)];
+    UIButton *upBtn    = [self miniButton:@"▲ Lên"   color:[UIColor systemGrayColor] action:@selector(moveUpTapped)];
+    UIButton *downBtn  = [self miniButton:@"▼ Xuống" color:[UIColor systemGrayColor] action:@selector(moveDownTapped)];
+    UIButton *rightBtn = [self miniButton:@"Phải ▶"  color:[UIColor systemGrayColor] action:@selector(moveRightTapped)];
+    UIButton *resetBtn = [self miniButton:@"Đặt lại" color:[UIColor systemOrangeColor] action:@selector(resetTransformTapped)];
+
+    UIStackView *pad = [[UIStackView alloc] initWithArrangedSubviews:@[leftBtn, upBtn, downBtn, rightBtn, resetBtn]];
+    pad.axis = UILayoutConstraintAxisHorizontal;
+    pad.spacing = 6;
+    pad.distribution = UIStackViewDistributionFillEqually;
+    pad.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [box addSubview:lbl];
+    [box addSubview:_offsetLabel];
+    [box addSubview:pad];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.topAnchor constraintEqualToAnchor:box.topAnchor constant:10],
+        [lbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
+        [_offsetLabel.centerYAnchor constraintEqualToAnchor:lbl.centerYAnchor],
+        [_offsetLabel.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
+
+        [pad.topAnchor constraintEqualToAnchor:lbl.bottomAnchor constant:8],
+        [pad.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12],
+        [pad.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12],
+        [pad.heightAnchor constraintEqualToConstant:36],
+        [pad.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-10]
+    ]];
+    return box;
+}
+
+- (UIButton *)miniButton:(NSString *)title color:(UIColor *)color action:(SEL)sel {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:title forState:UIControlStateNormal];
+    [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.backgroundColor = color;
+    btn.layer.cornerRadius = 8;
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
 }
 
 - (UIView *)rowWithTitle:(NSString *)title control:(UIView *)ctrl {
@@ -126,43 +240,78 @@
     return btn;
 }
 
-- (VCamConfig *)loadGlobalConfig {
-    NSString *dir = VCamGlobalDirectory();
-    NSString *plistPath = [dir stringByAppendingPathComponent:@"config.plist"];
-    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-    VCamConfig *cfg = [[VCamConfig alloc] init];
-    if ([dict isKindOfClass:[NSDictionary class]]) {
-        cfg.enabled = [dict[@"enabled"] boolValue];
-        cfg.mediaType = (VCamMediaType)[dict[@"mediaType"] integerValue];
-        NSString *rel = dict[@"mediaFileName"];
-        if ([rel isKindOfClass:[NSString class]] && rel.length > 0) {
-            NSString *full = [dir stringByAppendingPathComponent:rel];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:full]) {
-                cfg.mediaFilePath = full;
-            } else {
-                cfg.mediaType = VCamMediaTypeNone;
-            }
-        }
-        cfg.rotationDegrees = [dict[@"rotationDegrees"] integerValue];
-        cfg.mirrored = [dict[@"mirrored"] boolValue];
-        cfg.fitMode = (VCamFitMode)[dict[@"fitMode"] integerValue];
+- (UIImage *)renderPreviewImage:(UIImage *)rawImg config:(VCamConfig *)cfg {
+    if (!rawImg || !rawImg.CGImage) return rawImg;
+    CGImagePropertyOrientation cgOrient = kCGImagePropertyOrientationUp;
+    switch (rawImg.imageOrientation) {
+        case UIImageOrientationDown: cgOrient = kCGImagePropertyOrientationDown; break;
+        case UIImageOrientationLeft: cgOrient = kCGImagePropertyOrientationLeft; break;
+        case UIImageOrientationRight: cgOrient = kCGImagePropertyOrientationRight; break;
+        case UIImageOrientationUpMirrored: cgOrient = kCGImagePropertyOrientationUpMirrored; break;
+        case UIImageOrientationDownMirrored: cgOrient = kCGImagePropertyOrientationDownMirrored; break;
+        case UIImageOrientationLeftMirrored: cgOrient = kCGImagePropertyOrientationLeftMirrored; break;
+        case UIImageOrientationRightMirrored: cgOrient = kCGImagePropertyOrientationRightMirrored; break;
+        default: break;
     }
-    return cfg;
+    CIImage *img = [[CIImage imageWithCGImage:rawImg.CGImage] imageByApplyingCGOrientation:cgOrient];
+    CGRect ext0 = img.extent;
+    if (ext0.size.width <= 0 || ext0.size.height <= 0) return rawImg;
+    img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext0.origin.x, -ext0.origin.y)];
+
+    NSInteger deg = ((cfg.rotationDegrees % 360) + 360) % 360;
+    if (deg != 0) {
+        CGFloat rad = -(CGFloat)deg * M_PI / 180.0;
+        img = [img imageByApplyingTransform:CGAffineTransformMakeRotation(rad)];
+        CGRect ext = img.extent;
+        img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+    }
+    if (cfg.mirrored) {
+        CGRect ext = img.extent;
+        CGAffineTransform flip = CGAffineTransformTranslate(CGAffineTransformMakeScale(-1.0, 1.0), -ext.size.width, 0);
+        img = [img imageByApplyingTransform:flip];
+        CGRect newExt = img.extent;
+        img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(-newExt.origin.x, -newExt.origin.y)];
+    }
+
+    CGSize targetSize = CGSizeMake(600, 600);
+    CGRect srcExt = img.extent;
+    CGFloat sx = targetSize.width / srcExt.size.width;
+    CGFloat sy = targetSize.height / srcExt.size.height;
+    CGFloat baseScale = (cfg.fitMode == VCamFitModeAspectFit) ? MIN(sx, sy) : MAX(sx, sy);
+    CGFloat scale = baseScale * cfg.zoomScale;
+    CGFloat scaledW = srcExt.size.width * scale;
+    CGFloat scaledH = srcExt.size.height * scale;
+    CGFloat tx = (targetSize.width - scaledW) * 0.5 + cfg.offsetX * (targetSize.width * 0.5);
+    CGFloat ty = (targetSize.height - scaledH) * 0.5 + cfg.offsetY * (targetSize.height * 0.5);
+
+    img = [img imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CGRect post = img.extent;
+    img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(tx - post.origin.x, ty - post.origin.y)];
+    CIImage *bg = [[CIImage imageWithColor:[CIColor blackColor]] imageByCroppingToRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+    CIImage *out = [[img imageByCompositingOverImage:bg] imageByCroppingToRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+    CGImageRef cg = [_ciCtx createCGImage:out fromRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+    if (!cg) return rawImg;
+    UIImage *res = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return res;
 }
 
 - (void)reloadUI {
-    VCamConfig *cfg = [self loadGlobalConfig];
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
     _enableSwitch.on = cfg.enabled;
     _mirrorSwitch.on = cfg.mirrored;
     _rotSeg.selectedSegmentIndex = (cfg.rotationDegrees / 90) % 4;
     _fitSeg.selectedSegmentIndex = (cfg.fitMode == VCamFitModeAspectFit) ? 1 : 0;
+    _zoomLabel.text = [NSString stringWithFormat:@"%.1fx", cfg.zoomScale];
+    _offsetLabel.text = [NSString stringWithFormat:@"X: %+.2f | Y: %+.2f", cfg.offsetX, cfg.offsetY];
 
     NSString *mediaText = @"Chưa có media";
     _previewView.image = nil;
 
     if (cfg.mediaType == VCamMediaTypeImage && cfg.mediaFilePath.length > 0) {
         mediaText = @"Hình ảnh đã nạp";
-        _previewView.image = [UIImage imageWithContentsOfFile:cfg.mediaFilePath];
+        UIImage *raw = [UIImage imageWithContentsOfFile:cfg.mediaFilePath];
+        _previewView.image = [self renderPreviewImage:raw config:cfg];
     } else if (cfg.mediaType == VCamMediaTypeVideo && cfg.mediaFilePath.length > 0) {
         mediaText = @"Video đã nạp (tự động lặp)";
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:cfg.mediaFilePath] options:nil];
@@ -170,8 +319,9 @@
         gen.appliesPreferredTrackTransform = YES;
         CGImageRef cg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
         if (cg) {
-            _previewView.image = [UIImage imageWithCGImage:cg];
+            UIImage *raw = [UIImage imageWithCGImage:cg];
             CGImageRelease(cg);
+            _previewView.image = [self renderPreviewImage:raw config:cfg];
         }
     }
 
@@ -181,23 +331,79 @@
                          VCamGetJBRoot().length > 0 ? VCamGetJBRoot() : @"(Rootless/Default)"];
 }
 
-- (void)saveAndNotify:(VCamConfig *)cfg {
-    VCamSaveConfig(cfg, VCamGlobalDirectory());
+- (void)showAlert:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"VCamHide" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)saveAndNotify:(VCamConfig *)cfg mediaData:(NSData *)mediaData sourceVideoPath:(NSString *)srcVideo fileName:(NSString *)fileName {
+    BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, mediaData, srcVideo, fileName);
+    if (!ok) {
+        [self showAlert:@"Không ghi được cấu hình Global (kiểm tra quyền ghi RootHide)."];
+    }
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          CFSTR("com.vcamhide.configChanged"),
-                                         NULL,
-                                         NULL,
-                                         true);
+                                         NULL, NULL, true);
     [self reloadUI];
 }
 
 - (void)settingsChanged {
-    VCamConfig *cfg = [self loadGlobalConfig];
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    if (_enableSwitch.isOn && cfg.mediaType == VCamMediaTypeNone) {
+        _enableSwitch.on = NO;
+        [self showAlert:@"Vui lòng chọn Hình Ảnh hoặc Video trước khi bật Fake Camera."];
+        return;
+    }
     cfg.enabled = _enableSwitch.isOn;
     cfg.mirrored = _mirrorSwitch.isOn;
     cfg.rotationDegrees = _rotSeg.selectedSegmentIndex * 90;
     cfg.fitMode = (_fitSeg.selectedSegmentIndex == 1) ? VCamFitModeAspectFit : VCamFitModeAspectFill;
-    [self saveAndNotify:cfg];
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)zoomInTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.zoomScale = MIN(4.0, cfg.zoomScale + 0.1);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)zoomOutTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.zoomScale = MAX(0.3, cfg.zoomScale - 0.1);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)moveLeftTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.offsetX = MAX(-1.5, cfg.offsetX - 0.05);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)moveRightTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.offsetX = MIN(1.5, cfg.offsetX + 0.05);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)moveUpTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.offsetY = MIN(1.5, cfg.offsetY + 0.05);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)moveDownTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.offsetY = MAX(-1.5, cfg.offsetY - 0.05);
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
+}
+
+- (void)resetTransformTapped {
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+    cfg.zoomScale = 1.0;
+    cfg.offsetX = 0.0;
+    cfg.offsetY = 0.0;
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
 }
 
 - (void)pickImageTapped {
@@ -221,12 +427,11 @@
 }
 
 - (void)clearTapped {
-    VCamClearMediaInDirectory(VCamGlobalDirectory());
-    VCamConfig *cfg = [self loadGlobalConfig];
+    VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
     cfg.enabled = NO;
     cfg.mediaType = VCamMediaTypeNone;
     cfg.mediaFilePath = nil;
-    [self saveAndNotify:cfg];
+    [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
 }
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
@@ -235,43 +440,62 @@
     if (!res) return;
 
     NSItemProvider *provider = res.itemProvider;
-    NSString *globalDir = VCamGlobalDirectory();
 
-    if (!_pickingVideo && [provider canLoadObjectOfClass:[UIImage class]]) {
-        [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
-            UIImage *img = (UIImage *)object;
-            if (!img) return;
-            NSData *jpg = UIImageJPEGRepresentation(img, 0.95);
-            if (!jpg) return;
-            VCamClearMediaInDirectory(globalDir);
-            NSString *dest = [globalDir stringByAppendingPathComponent:@"active_image.jpg"];
-            [jpg writeToFile:dest atomically:YES];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                VCamConfig *cfg = [self loadGlobalConfig];
-                cfg.enabled = YES;
-                cfg.mediaType = VCamMediaTypeImage;
-                cfg.mediaFilePath = dest;
-                [self saveAndNotify:cfg];
-            });
-        }];
-    } else if (_pickingVideo && [provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
-        [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *error) {
-            if (!url) return;
-            VCamClearMediaInDirectory(globalDir);
-            NSString *dest = [globalDir stringByAppendingPathComponent:@"active_video.mp4"];
-            NSURL *destURL = [NSURL fileURLWithPath:dest];
-            [[NSFileManager defaultManager] removeItemAtURL:destURL error:nil];
-            NSError *cpErr = nil;
-            [[NSFileManager defaultManager] copyItemAtURL:url toURL:destURL error:&cpErr];
-            if (cpErr) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                VCamConfig *cfg = [self loadGlobalConfig];
-                cfg.enabled = YES;
-                cfg.mediaType = VCamMediaTypeVideo;
-                cfg.mediaFilePath = dest;
-                [self saveAndNotify:cfg];
-            });
-        }];
+    if (!_pickingVideo) {
+        NSString *imgType = [provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]
+            ? UTTypeImage.identifier
+            : provider.registeredTypeIdentifiers.firstObject;
+        if (imgType.length > 0) {
+            [provider loadFileRepresentationForTypeIdentifier:imgType completionHandler:^(NSURL *url, NSError *error) {
+                NSData *rawData = url ? [NSData dataWithContentsOfURL:url] : nil;
+                UIImage *img = rawData ? [UIImage imageWithData:rawData] : nil;
+                NSData *jpg = img ? UIImageJPEGRepresentation(img, 0.95) : nil;
+                if (jpg) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+                        cfg.enabled = YES;
+                        cfg.mediaType = VCamMediaTypeImage;
+                        [self saveAndNotify:cfg mediaData:jpg sourceVideoPath:nil fileName:@"active_image.jpg"];
+                    });
+                    return;
+                }
+                if ([provider canLoadObjectOfClass:[UIImage class]]) {
+                    [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *err2) {
+                        UIImage *uimg = (UIImage *)object;
+                        NSData *ujpg = uimg ? UIImageJPEGRepresentation(uimg, 0.95) : nil;
+                        if (!ujpg) return;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+                            cfg.enabled = YES;
+                            cfg.mediaType = VCamMediaTypeImage;
+                            [self saveAndNotify:cfg mediaData:ujpg sourceVideoPath:nil fileName:@"active_image.jpg"];
+                        });
+                    }];
+                }
+            }];
+        }
+    } else {
+        NSString *vidType = [provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]
+            ? UTTypeMovie.identifier
+            : provider.registeredTypeIdentifiers.firstObject;
+        if (vidType.length > 0) {
+            [provider loadFileRepresentationForTypeIdentifier:vidType completionHandler:^(NSURL *url, NSError *error) {
+                if (!url) return;
+                NSString *ext = url.pathExtension.length > 0 ? url.pathExtension.lowercaseString : @"mp4";
+                NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
+                NSString *tmpCopy = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
+                [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
+                if ([[NSFileManager defaultManager] copyItemAtPath:url.path toPath:tmpCopy error:nil]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+                        cfg.enabled = YES;
+                        cfg.mediaType = VCamMediaTypeVideo;
+                        [self saveAndNotify:cfg mediaData:nil sourceVideoPath:tmpCopy fileName:fileName];
+                        [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
+                    });
+                }
+            }];
+        }
     }
 }
 
