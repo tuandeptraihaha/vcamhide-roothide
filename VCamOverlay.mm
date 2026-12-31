@@ -454,14 +454,36 @@
 }
 
 - (void)openCompanionAppTapped {
-    Class lsCls = NSClassFromString(@"LSApplicationWorkspace");
-    if (lsCls) {
-        id ws = ((id (*)(id, SEL))objc_msgSend)(lsCls, @selector(defaultWorkspace));
-        if (ws) {
-            ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(ws, @selector(openApplicationWithBundleID:), @"com.vcamhide.app");
+    BOOL launched = NO;
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL sbLaunchSel = NSSelectorFromString(@"launchApplicationWithIdentifier:suspended:");
+    if ([app respondsToSelector:sbLaunchSel]) {
+        launched = ((BOOL (*)(id, SEL, NSString *, BOOL))objc_msgSend)(app, sbLaunchSel, @"com.vcamhide.app", NO);
+    }
+    if (!launched) {
+        Class lsCls = NSClassFromString(@"LSApplicationWorkspace");
+        if (lsCls) {
+            id ws = ((id (*)(id, SEL))objc_msgSend)(lsCls, @selector(defaultWorkspace));
+            if (ws) {
+                launched = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(ws, @selector(openApplicationWithBundleID:), @"com.vcamhide.app");
+            }
         }
     }
-    [self closeTapped];
+    if (launched) {
+        [self closeTapped];
+        return;
+    }
+
+    NSURL *url = [NSURL URLWithString:@"vcamhide://"];
+    [app openURL:url options:@{} completionHandler:^(BOOL success) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (success) {
+                [self closeTapped];
+            } else {
+                [self showAlert:@"Không tự mở được app VCamHide. Hãy bấm trực tiếp icon app VCamHide trên màn hình chính để chọn ảnh/video."];
+            }
+        });
+    }];
 }
 
 - (void)clearTapped {

@@ -5,6 +5,13 @@ for d in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
         chown -R mobile:mobile "$d/usr/lib/TweakInject/VCamHideData"
         chmod -R 0777 "$d/usr/lib/TweakInject/VCamHideData"
     fi
+    if [ -d "$d/Applications/VCamHide.app" ]; then
+        if [ -x "$d/usr/bin/uicache" ]; then
+            "$d/usr/bin/uicache" -p "$d/Applications/VCamHide.app" >/dev/null 2>&1 || true
+        elif command -v uicache >/dev/null 2>&1; then
+            uicache -p "$d/Applications/VCamHide.app" >/dev/null 2>&1 || true
+        fi
+    fi
 done
 mkdir -p "/var/mobile/Library/Application Support/VCamHide"
 chown -R mobile:mobile "/var/mobile/Library/Application Support/VCamHide"
