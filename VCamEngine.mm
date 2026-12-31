@@ -305,7 +305,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
                                   dispatch_time(DISPATCH_TIME_NOW, intervalNs),
                                   intervalNs,
                                   intervalNs / 4);
-        __weak typeof(self) weakSelf = self;
+        __weak __typeof__(self) weakSelf = self;
         dispatch_source_set_event_handler(_decoderTimer, ^{
             [weakSelf decodeNextFrameOnDecoderQueue];
         });

@@ -364,7 +364,7 @@
     if (!topVC) return;
 
     VCamMenuViewController *menu = [[VCamMenuViewController alloc] init];
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
     menu.onConfigChanged = ^{
         [weakSelf refreshButtonBadge];
     };
