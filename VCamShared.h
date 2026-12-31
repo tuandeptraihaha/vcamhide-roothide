@@ -39,6 +39,6 @@ FOUNDATION_EXPORT VCamConfig *VCamLoadGlobalOnlyConfig(void);
 FOUNDATION_EXPORT BOOL VCamSaveConfig(VCamConfig *config, NSString *directory);
 FOUNDATION_EXPORT BOOL VCamSaveGlobalConfigAndMedia(VCamConfig *config, NSData * _Nullable mediaData, NSString * _Nullable sourceVideoPath, NSString * _Nullable fileName);
 FOUNDATION_EXPORT void VCamClearMediaInDirectory(NSString *directory);
-FOUNDATION_EXPORT nullable NSData *VCamDownscaleImageDataToJPEG(NSData *rawData, NSUInteger maxPixelSize, CGFloat quality);
+FOUNDATION_EXPORT NSData * _Nullable VCamDownscaleImageDataToJPEG(NSData *rawData, NSUInteger maxPixelSize, CGFloat quality);
 
 NS_ASSUME_NONNULL_END
