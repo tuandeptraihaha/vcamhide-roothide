@@ -156,15 +156,62 @@ static void VCamInstallPickerHookIfNeeded(id delegate) {
 
 - (void)setVideoSettings:(NSDictionary<NSString *, id> *)videoSettings {
     if (videoSettings) {
-        NSNumber *fmt = videoSettings[(id)kCVPixelBufferPixelFormatTypeKey];
-        if (fmt &&
-            fmt.unsignedIntValue != kCVPixelFormatType_32BGRA &&
-            fmt.unsignedIntValue != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
-            fmt.unsignedIntValue != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-            NSMutableDictionary *mut = [videoSettings mutableCopy];
-            mut[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-            %orig(mut);
-            return;
+        id fmtObj = videoSettings[(id)kCVPixelBufferPixelFormatTypeKey];
+        if ([fmtObj isKindOfClass:[NSNumber class]]) {
+            OSType fmt = [(NSNumber *)fmtObj unsignedIntValue];
+            if (fmt != kCVPixelFormatType_32BGRA &&
+                fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+                fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                NSMutableDictionary *mut = [videoSettings mutableCopy];
+                mut[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+                %orig(mut);
+                return;
+            }
+        }
+    }
+    %orig;
+}
+
+%end
+
+static const void *kVCamSyncedSampleKey = &kVCamSyncedSampleKey;
+
+%hook AVCaptureSynchronizedSampleBufferData
+
+- (CMSampleBufferRef)sampleBuffer {
+    CMSampleBufferRef orig = %orig;
+    if (orig && [[VCamEngine shared] isEnabled]) {
+        CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(orig);
+        if (fd && CMFormatDescriptionGetMediaType(fd) == kCMMediaType_Video) {
+            CMSampleBufferRef cached = (__bridge CMSampleBufferRef)objc_getAssociatedObject(self, kVCamSyncedSampleKey);
+            if (!cached) {
+                cached = [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:orig];
+                if (cached) {
+                    objc_setAssociatedObject(self, kVCamSyncedSampleKey, CFBridgingRelease(cached), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    return cached;
+                }
+            } else {
+                return cached;
+            }
+        }
+    }
+    return orig;
+}
+
+%end
+
+%hook AVSampleBufferDisplayLayer
+
+- (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    if (sampleBuffer && [[VCamEngine shared] isEnabled]) {
+        CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sampleBuffer);
+        if (fd && CMFormatDescriptionGetMediaType(fd) == kCMMediaType_Video) {
+            CMSampleBufferRef rep = [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:sampleBuffer];
+            if (rep) {
+                %orig(rep);
+                CFRelease(rep);
+                return;
+            }
         }
     }
     %orig;
@@ -420,6 +467,11 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 }
 
 - (void)becomeKeyWindow {
+    %orig;
+    [[VCamOverlayManager shared] attachToWindowIfNeeded:self];
+}
+
+- (void)setRootViewController:(UIViewController *)rootViewController {
     %orig;
     [[VCamOverlayManager shared] attachToWindowIfNeeded:self];
 }

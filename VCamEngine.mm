@@ -546,6 +546,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
 
 - (nullable CMSampleBufferRef)copyReplacedSampleBufferFromSampleBuffer:(CMSampleBufferRef)origBuffer CF_RETURNS_RETAINED {
     if (!origBuffer || !self.isEnabled) return NULL;
+    if (CMGetAttachment(origBuffer, CFSTR("VCamReplaced"), NULL) != NULL) return NULL;
     CVImageBufferRef origPB = CMSampleBufferGetImageBuffer(origBuffer);
     if (!origPB) return NULL;
 
@@ -556,6 +557,8 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
 
     CVPixelBufferRef fakePB = [self copyRenderedPixelBufferMatchingWidth:width height:height format:fmt];
     if (!fakePB) return NULL;
+
+    CVBufferPropagateAttachments(origPB, fakePB);
 
     CMVideoFormatDescriptionRef formatDesc = NULL;
     OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, fakePB, &formatDesc);
@@ -581,6 +584,9 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     if (status != noErr) {
         if (outSample) CFRelease(outSample);
         return NULL;
+    }
+    if (outSample) {
+        CMSetAttachment(outSample, CFSTR("VCamReplaced"), kCFBooleanTrue, kCMAttachmentMode_ShouldNotPropagate);
     }
     return outSample;
 }
