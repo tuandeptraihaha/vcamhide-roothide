@@ -111,6 +111,8 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     size_t _outPoolW;
     size_t _outPoolH;
     OSType _outPoolFmt;
+        CGImageRef _cachedStaticCGImage;
+    CGSize _cachedStaticCGSize;
 }
 
 + (instancetype)shared {
@@ -151,6 +153,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     }
     if (_bgraPool) CVPixelBufferPoolRelease(_bgraPool);
     if (_outPool) CVPixelBufferPoolRelease(_outPool);
+    if (_cachedStaticCGImage) CGImageRelease(_cachedStaticCGImage);
     if (_srgbColorSpace) CGColorSpaceRelease(_srgbColorSpace);
 }
 
@@ -196,6 +199,11 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         CVPixelBufferRelease(_latestVideoPixelBuffer);
         _latestVideoPixelBuffer = NULL;
     }
+    if (_cachedStaticCGImage) {
+        CGImageRelease(_cachedStaticCGImage);
+        _cachedStaticCGImage = NULL;
+    }
+    _cachedStaticCGSize = CGSizeZero;
     _videoPreferredTransform = CGAffineTransformIdentity;
     os_unfair_lock_unlock(&_lock);
 
@@ -461,9 +469,13 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     }
 
     if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        fmt != kCVPixelFormatType_32BGRA) {
+        OSType targetNV12Fmt = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
         CVPixelBufferPoolRef bgraPool = [self poolForBGRADimensions:width height:height];
-        CVPixelBufferPoolRef nv12Pool = [self poolForOutputDimensions:width height:height format:fmt];
+        CVPixelBufferPoolRef nv12Pool = [self poolForOutputDimensions:width height:height format:targetNV12Fmt];
         if (!bgraPool || !nv12Pool) return NULL;
 
         CVPixelBufferRef bgraPB = NULL;
@@ -481,7 +493,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
                     bounds:CGRectMake(0, 0, (CGFloat)width, (CGFloat)height)
                 colorSpace:_srgbColorSpace];
 
-        BOOL fullRange = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        BOOL fullRange = (targetNV12Fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
         VCamConvertBGRAtoNV12(bgraPB, nv12PB, fullRange);
         CVPixelBufferRelease(bgraPB);
         return nv12PB;
@@ -542,8 +554,28 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     }
     if (renderSize.width <= 0 || renderSize.height <= 0) return NULL;
 
+    if (cfg.mediaType == VCamMediaTypeImage) {
+        os_unfair_lock_lock(&_lock);
+        if (_cachedStaticCGImage &&
+            fabs(_cachedStaticCGSize.width - renderSize.width) < 1.0 &&
+            fabs(_cachedStaticCGSize.height - renderSize.height) < 1.0) {
+            CGImageRef ret = CGImageRetain(_cachedStaticCGImage);
+            os_unfair_lock_unlock(&_lock);
+            return ret;
+        }
+        os_unfair_lock_unlock(&_lock);
+    }
+
     CIImage *finalImg = [self transformImage:src toSize:renderSize config:cfg];
-    return [_ciContext createCGImage:finalImg fromRect:CGRectMake(0, 0, renderSize.width, renderSize.height)];
+    CGImageRef cg = [_ciContext createCGImage:finalImg fromRect:CGRectMake(0, 0, renderSize.width, renderSize.height)];
+    if (cg && cfg.mediaType == VCamMediaTypeImage) {
+        os_unfair_lock_lock(&_lock);
+        if (_cachedStaticCGImage) CGImageRelease(_cachedStaticCGImage);
+        _cachedStaticCGImage = CGImageRetain(cg);
+        _cachedStaticCGSize = renderSize;
+        os_unfair_lock_unlock(&_lock);
+    }
+    return cg;
 }
 
 - (nullable UIImage *)currentUIImage {

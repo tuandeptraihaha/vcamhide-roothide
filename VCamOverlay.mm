@@ -628,41 +628,35 @@
         return;
     }
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL sbRunning = VCamIsSyncServerRunning();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!window.rootViewController) return;
-            if (sbRunning) {
-                return;
-            }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!window.rootViewController) return;
 
-            if (!_floatingBtn) {
-                _floatingBtn = [self createFloatingButtonInBounds:window.bounds];
-            }
+        if (!_floatingBtn) {
+            _floatingBtn = [self createFloatingButtonInBounds:window.bounds];
+        }
 
-            if (_floatingBtn.superview != window) {
-                [_floatingBtn removeFromSuperview];
-                [window addSubview:_floatingBtn];
-                _attachedWindow = window;
+        if (_floatingBtn.superview != window) {
+            [_floatingBtn removeFromSuperview];
+            [window addSubview:_floatingBtn];
+            _attachedWindow = window;
 
-                BOOL hasGesture = NO;
-                for (UIGestureRecognizer *gr in window.gestureRecognizers) {
-                    if ([gr.name isEqualToString:@"VCamToggleGesture"]) {
-                        hasGesture = YES;
-                        break;
-                    }
-                }
-                if (!hasGesture) {
-                    UITapGestureRecognizer *toggleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleButtonVisibility)];
-                    toggleTap.numberOfTouchesRequired = 3;
-                    toggleTap.numberOfTapsRequired = 2;
-                    toggleTap.name = @"VCamToggleGesture";
-                    [window addGestureRecognizer:toggleTap];
+            BOOL hasGesture = NO;
+            for (UIGestureRecognizer *gr in window.gestureRecognizers) {
+                if ([gr.name isEqualToString:@"VCamToggleGesture"]) {
+                    hasGesture = YES;
+                    break;
                 }
             }
-            [window bringSubviewToFront:_floatingBtn];
-            [self refreshButtonBadge];
-        });
+            if (!hasGesture) {
+                UITapGestureRecognizer *toggleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleButtonVisibility)];
+                toggleTap.numberOfTouchesRequired = 3;
+                toggleTap.numberOfTapsRequired = 2;
+                toggleTap.name = @"VCamToggleGesture";
+                [window addGestureRecognizer:toggleTap];
+            }
+        }
+        [window bringSubviewToFront:_floatingBtn];
+        [self refreshButtonBadge];
     });
 }
 

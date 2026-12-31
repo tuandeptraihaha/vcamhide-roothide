@@ -37,6 +37,8 @@ jobs:
       - name: Build RootHide .deb package
         run: |
           export THEOS_PACKAGE_SCHEME=roothide
+          sed -i '' 's/\r$//' layout/DEBIAN/postinst || true
+          chmod 0755 layout/DEBIAN/postinst
           make clean || true
           make package FINALPACKAGE=1
           ls -la packages/

@@ -82,7 +82,7 @@ NSString *VCamGetJBRoot(void) {
 NSString *VCamGlobalDirectory(void) {
     NSString *jbroot = VCamGetJBRoot();
     NSString *dir = (jbroot.length > 0)
-        ? [jbroot stringByAppendingPathComponent:@"Library/Application Support/VCamHide"]
+        ? [jbroot stringByAppendingPathComponent:@"usr/lib/TweakInject/VCamHideData"]
         : @"/var/mobile/Library/Application Support/VCamHide";
     VCamEnsureDirectory(dir);
     return dir;

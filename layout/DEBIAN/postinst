@@ -1,0 +1,12 @@
+#!/bin/sh
+for d in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
+    if [ -d "$d/usr/lib/TweakInject" ]; then
+        mkdir -p "$d/usr/lib/TweakInject/VCamHideData"
+        chown -R mobile:mobile "$d/usr/lib/TweakInject/VCamHideData"
+        chmod -R 0777 "$d/usr/lib/TweakInject/VCamHideData"
+    fi
+done
+mkdir -p "/var/mobile/Library/Application Support/VCamHide"
+chown -R mobile:mobile "/var/mobile/Library/Application Support/VCamHide"
+chmod -R 0777 "/var/mobile/Library/Application Support/VCamHide"
+exit 0

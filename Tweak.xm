@@ -154,6 +154,22 @@ static void VCamInstallPickerHookIfNeeded(id delegate) {
     %orig;
 }
 
+- (void)setVideoSettings:(NSDictionary<NSString *, id> *)videoSettings {
+    if (videoSettings) {
+        NSNumber *fmt = videoSettings[(id)kCVPixelBufferPixelFormatTypeKey];
+        if (fmt &&
+            fmt.unsignedIntValue != kCVPixelFormatType_32BGRA &&
+            fmt.unsignedIntValue != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+            fmt.unsignedIntValue != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+            NSMutableDictionary *mut = [videoSettings mutableCopy];
+            mut[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            %orig(mut);
+            return;
+        }
+    }
+    %orig;
+}
+
 %end
 
 %hook AVCaptureSession
@@ -296,10 +312,12 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
         overlay = [CALayer layer];
         overlay.hidden = YES;
         overlay.masksToBounds = YES;
+        overlay.zPosition = 99999.0;
         [preview addSublayer:overlay];
         objc_setAssociatedObject(preview, kOverlayLayerKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     overlay.frame = preview.bounds;
+    overlay.zPosition = 99999.0;
     if ([preview.videoGravity isEqualToString:AVLayerVideoGravityResizeAspect]) {
         overlay.contentsGravity = kCAGravityResizeAspect;
     } else if ([preview.videoGravity isEqualToString:AVLayerVideoGravityResize]) {
@@ -319,20 +337,25 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
     }
 
     BOOL enabled = [[VCamEngine shared] isEnabled];
-    CGImageRef frame = NULL;
-    if (enabled) {
-        frame = [[VCamEngine shared] copyCurrentCGImageForSize:CGSizeMake(720, 1280)];
-    }
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (AVCaptureVideoPreviewLayer *preview in all) {
         CALayer *overlay = [self ensureOverlaySublayerOn:preview];
-        if (enabled && frame) {
-            overlay.hidden = NO;
-            overlay.contents = (__bridge id)frame;
-            if (overlay.superlayer == preview && preview.sublayers.lastObject != overlay) {
-                [preview addSublayer:overlay];
+        if (enabled && preview.bounds.size.width > 1 && preview.bounds.size.height > 1) {
+            CGSize sz = CGSizeMake(MIN(1080, preview.bounds.size.width * 2.0),
+                                   MIN(1920, preview.bounds.size.height * 2.0));
+            CGImageRef frame = [[VCamEngine shared] copyCurrentCGImageForSize:sz];
+            if (frame) {
+                overlay.hidden = NO;
+                overlay.contents = (__bridge id)frame;
+                if (overlay.superlayer == preview && preview.sublayers.lastObject != overlay) {
+                    [preview addSublayer:overlay];
+                }
+                CGImageRelease(frame);
+            } else {
+                overlay.hidden = YES;
+                overlay.contents = nil;
             }
         } else {
             overlay.hidden = YES;
@@ -340,15 +363,19 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
         }
     }
     [CATransaction commit];
-
-    if (frame) {
-        CGImageRelease(frame);
-    }
 }
 
 @end
 
 %hook AVCaptureVideoPreviewLayer
+
+- (instancetype)init {
+    self = %orig;
+    if (self) {
+        [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
+    }
+    return self;
+}
 
 - (instancetype)initWithSession:(AVCaptureSession *)session {
     self = %orig;
@@ -359,6 +386,11 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 }
 
 - (void)setSession:(AVCaptureSession *)session {
+    %orig;
+    [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
+}
+
+- (void)setSessionWithNoConnection:(AVCaptureSession *)session {
     %orig;
     [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
 }
