@@ -2,6 +2,7 @@
 #import "VCamShared.h"
 #import "VCamEngine.h"
 #import "VCamSyncServer.h"
+#import "VCamDCIMPicker.h"
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
@@ -116,13 +117,8 @@
     [_enableSwitch addTarget:self action:@selector(settingChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self rowWithTitle:@"Bật Fake Camera" control:_enableSwitch]];
 
-    if (_isSpringBoard) {
-        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Ảnh / Video (Mở VCamHide)" color:[UIColor systemBlueColor] action:@selector(openCompanionAppTapped)]];
-    } else {
-        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Hình Ảnh (Apply Image)" color:[UIColor systemBlueColor] action:@selector(pickImageTapped)]];
-        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Video (Apply Video)" color:[UIColor systemIndigoColor] action:@selector(pickVideoTapped)]];
-        [stack addArrangedSubview:[self actionButtonWithTitle:@"Mở App VCamHide" color:[UIColor colorWithWhite:0.25 alpha:1.0] action:@selector(openCompanionAppTapped)]];
-    }
+    [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Hình Ảnh (Apply Image)" color:[UIColor systemBlueColor] action:@selector(pickImageTapped)]];
+    [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Video (Apply Video)" color:[UIColor systemIndigoColor] action:@selector(pickVideoTapped)]];
 
     [stack addArrangedSubview:[self actionButtonWithTitle:@"Xóa Media (Về Camera thật)" color:[UIColor systemRedColor] action:@selector(clearTapped)]];
 
@@ -433,24 +429,81 @@
     [self saveConfig:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
 }
 
-- (void)pickImageTapped {
-    _pickingVideo = NO;
+- (void)presentSystemPickerForVideo:(BOOL)isVideo {
+    _pickingVideo = isVideo;
     PHPickerConfiguration *pCfg = [[PHPickerConfiguration alloc] init];
     pCfg.selectionLimit = 1;
-    pCfg.filter = [PHPickerFilter imagesFilter];
+    pCfg.filter = isVideo ? [PHPickerFilter videosFilter] : [PHPickerFilter imagesFilter];
     PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:pCfg];
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
 
+- (void)applyPickedDCIMFileURL:(NSURL *)fileURL isVideo:(BOOL)isVideo {
+    if (!fileURL) return;
+    _statusLabel.text = @"Đang xử lý media...";
+    if (!isVideo) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *rawData = [NSData dataWithContentsOfURL:fileURL];
+            NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!jpg) {
+                    [self showAlert:@"Không đọc được hình ảnh đã chọn."];
+                    [self refreshUI];
+                    return;
+                }
+                VCamConfig *cfg = [self activeReadableConfig];
+                cfg.enabled = YES;
+                cfg.mediaType = VCamMediaTypeImage;
+                [self saveConfig:cfg mediaData:jpg sourceVideoPath:nil fileName:@"active_image.jpg"];
+            });
+        });
+    } else {
+        NSString *ext = fileURL.pathExtension.length > 0 ? fileURL.pathExtension.lowercaseString : @"mp4";
+        NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
+        VCamConfig *cfg = [self activeReadableConfig];
+        cfg.enabled = YES;
+        cfg.mediaType = VCamMediaTypeVideo;
+        [self saveConfig:cfg mediaData:nil sourceVideoPath:fileURL.path fileName:fileName];
+    }
+}
+
+- (void)pickImageTapped {
+    _pickingVideo = NO;
+    if ([VCamDCIMPickerController isDCIMReadable]) {
+        VCamDCIMPickerController *dcim = [[VCamDCIMPickerController alloc] init];
+        dcim.pickingVideo = NO;
+        __weak __typeof__(self) weakSelf = self;
+        dcim.onSelectFileURL = ^(NSURL *url) {
+            [weakSelf applyPickedDCIMFileURL:url isVideo:NO];
+        };
+        dcim.onFallbackSystemPicker = ^{
+            [weakSelf presentSystemPickerForVideo:NO];
+        };
+        dcim.modalPresentationStyle = UIModalPresentationPageSheet;
+        [self presentViewController:dcim animated:YES completion:nil];
+        return;
+    }
+    [self presentSystemPickerForVideo:NO];
+}
+
 - (void)pickVideoTapped {
     _pickingVideo = YES;
-    PHPickerConfiguration *pCfg = [[PHPickerConfiguration alloc] init];
-    pCfg.selectionLimit = 1;
-    pCfg.filter = [PHPickerFilter videosFilter];
-    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:pCfg];
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    if ([VCamDCIMPickerController isDCIMReadable]) {
+        VCamDCIMPickerController *dcim = [[VCamDCIMPickerController alloc] init];
+        dcim.pickingVideo = YES;
+        __weak __typeof__(self) weakSelf = self;
+        dcim.onSelectFileURL = ^(NSURL *url) {
+            [weakSelf applyPickedDCIMFileURL:url isVideo:YES];
+        };
+        dcim.onFallbackSystemPicker = ^{
+            [weakSelf presentSystemPickerForVideo:YES];
+        };
+        dcim.modalPresentationStyle = UIModalPresentationPageSheet;
+        [self presentViewController:dcim animated:YES completion:nil];
+        return;
+    }
+    [self presentSystemPickerForVideo:YES];
 }
 
 - (void)openCompanionAppTapped {

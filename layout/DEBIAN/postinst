@@ -6,11 +6,12 @@ for d in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
         chmod -R 0777 "$d/usr/lib/TweakInject/VCamHideData"
     fi
     if [ -d "$d/Applications/VCamHide.app" ]; then
-        if [ -x "$d/usr/bin/uicache" ]; then
-            "$d/usr/bin/uicache" -p "$d/Applications/VCamHide.app" >/dev/null 2>&1 || true
-        elif command -v uicache >/dev/null 2>&1; then
-            uicache -p "$d/Applications/VCamHide.app" >/dev/null 2>&1 || true
-        fi
+        for u in "$d/usr/bin/uicache" "$d/basebin/uicache" "/var/jb/usr/bin/uicache" "/usr/bin/uicache"; do
+            if [ -x "$u" ]; then
+                "$u" -p "$d/Applications/VCamHide.app" >/dev/null 2>&1 || true
+                break
+            fi
+        done
     fi
 done
 mkdir -p "/var/mobile/Library/Application Support/VCamHide"

@@ -1,5 +1,6 @@
 #import "MainViewController.h"
 #import "../VCamShared.h"
+#import "../VCamDCIMPicker.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
@@ -426,26 +427,87 @@
     [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
 }
 
-- (void)pickImageTapped {
-    _pickingVideo = NO;
+- (void)presentSystemImagePickerForVideo:(BOOL)isVideo {
+    _pickingVideo = isVideo;
     UIImagePickerController *picker = [[UIImagePickerController alloc] init];
     picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    picker.mediaTypes = @[UTTypeImage.identifier];
+    picker.mediaTypes = @[isVideo ? UTTypeMovie.identifier : UTTypeImage.identifier];
+    if (isVideo) {
+        picker.videoQuality = UIImagePickerControllerQualityTypeHigh;
+        picker.videoExportPreset = AVAssetExportPresetPassthrough;
+    }
     picker.allowsEditing = NO;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
 
+- (void)applyPickedDCIMFileURL:(NSURL *)fileURL isVideo:(BOOL)isVideo {
+    if (!fileURL) return;
+    _statusLabel.text = @"Đang nạp ảnh/video...";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+        BOOL ok = NO;
+        if (!isVideo) {
+            NSData *rawData = [NSData dataWithContentsOfURL:fileURL];
+            NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
+            if (jpg) {
+                cfg.enabled = YES;
+                cfg.mediaType = VCamMediaTypeImage;
+                ok = VCamSaveGlobalConfigAndMedia(cfg, jpg, nil, @"active_image.jpg");
+            }
+        } else {
+            NSString *ext = fileURL.pathExtension.length > 0 ? fileURL.pathExtension.lowercaseString : @"mp4";
+            NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
+            cfg.enabled = YES;
+            cfg.mediaType = VCamMediaTypeVideo;
+            ok = VCamSaveGlobalConfigAndMedia(cfg, nil, fileURL.path, fileName);
+        }
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFSTR("com.vcamhide.configChanged"),
+                                             NULL, NULL, true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) [self showAlert:@"Không lưu được media đã chọn."];
+            [self reloadUI];
+        });
+    });
+}
+
+- (void)pickImageTapped {
+    _pickingVideo = NO;
+    if ([VCamDCIMPickerController isDCIMReadable]) {
+        VCamDCIMPickerController *dcim = [[VCamDCIMPickerController alloc] init];
+        dcim.pickingVideo = NO;
+        __weak __typeof__(self) weakSelf = self;
+        dcim.onSelectFileURL = ^(NSURL *url) {
+            [weakSelf applyPickedDCIMFileURL:url isVideo:NO];
+        };
+        dcim.onFallbackSystemPicker = ^{
+            [weakSelf presentSystemImagePickerForVideo:NO];
+        };
+        dcim.modalPresentationStyle = UIModalPresentationPageSheet;
+        [self presentViewController:dcim animated:YES completion:nil];
+        return;
+    }
+    [self presentSystemImagePickerForVideo:NO];
+}
+
 - (void)pickVideoTapped {
     _pickingVideo = YES;
-    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    picker.mediaTypes = @[UTTypeMovie.identifier];
-    picker.videoQuality = UIImagePickerControllerQualityTypeHigh;
-    picker.videoExportPreset = AVAssetExportPresetPassthrough;
-    picker.allowsEditing = NO;
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    if ([VCamDCIMPickerController isDCIMReadable]) {
+        VCamDCIMPickerController *dcim = [[VCamDCIMPickerController alloc] init];
+        dcim.pickingVideo = YES;
+        __weak __typeof__(self) weakSelf = self;
+        dcim.onSelectFileURL = ^(NSURL *url) {
+            [weakSelf applyPickedDCIMFileURL:url isVideo:YES];
+        };
+        dcim.onFallbackSystemPicker = ^{
+            [weakSelf presentSystemImagePickerForVideo:YES];
+        };
+        dcim.modalPresentationStyle = UIModalPresentationPageSheet;
+        [self presentViewController:dcim animated:YES completion:nil];
+        return;
+    }
+    [self presentSystemImagePickerForVideo:YES];
 }
 
 - (void)clearTapped {

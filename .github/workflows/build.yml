@@ -42,6 +42,8 @@ jobs:
           make clean || true
           make package FINALPACKAGE=1
           ls -la packages/
+          dpkg-deb -I packages/*.deb
+          dpkg-deb -c packages/*.deb | head -n 40
 
       - name: Build Sileo APT repository
         run: |
