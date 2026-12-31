@@ -3,11 +3,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
-#import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 
-@interface MainViewController () <PHPickerViewControllerDelegate>
+@interface MainViewController () <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @end
 
 @implementation MainViewController {
@@ -429,20 +428,22 @@
 
 - (void)pickImageTapped {
     _pickingVideo = NO;
-    PHPickerConfiguration *pCfg = [[PHPickerConfiguration alloc] init];
-    pCfg.selectionLimit = 1;
-    pCfg.filter = [PHPickerFilter imagesFilter];
-    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:pCfg];
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+    picker.mediaTypes = @[UTTypeImage.identifier];
+    picker.allowsEditing = NO;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)pickVideoTapped {
     _pickingVideo = YES;
-    PHPickerConfiguration *pCfg = [[PHPickerConfiguration alloc] init];
-    pCfg.selectionLimit = 1;
-    pCfg.filter = [PHPickerFilter videosFilter];
-    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:pCfg];
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+    picker.mediaTypes = @[UTTypeMovie.identifier];
+    picker.videoQuality = UIImagePickerControllerQualityTypeHigh;
+    picker.videoExportPreset = AVAssetExportPresetPassthrough;
+    picker.allowsEditing = NO;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
 }
@@ -455,71 +456,64 @@
     [self saveAndNotify:cfg mediaData:nil sourceVideoPath:nil fileName:nil];
 }
 
-- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
     [picker dismissViewControllerAnimated:YES completion:nil];
-    PHPickerResult *res = results.firstObject;
-    if (!res) return;
+}
 
-    _statusLabel.text = @"Đang xử lý media...";
-    NSItemProvider *provider = res.itemProvider;
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary<UIImagePickerControllerInfoKey, id> *)info {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    _statusLabel.text = @"Đang nạp ảnh/video...";
 
-    if (!_pickingVideo) {
-        NSString *imgType = [provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]
-            ? UTTypeImage.identifier
-            : provider.registeredTypeIdentifiers.firstObject;
-        if (imgType.length > 0) {
-            [provider loadFileRepresentationForTypeIdentifier:imgType completionHandler:^(NSURL *url, NSError *error) {
-                NSData *rawData = url ? [NSData dataWithContentsOfURL:url] : nil;
-                NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
-                if (jpg) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
-                        cfg.enabled = YES;
-                        cfg.mediaType = VCamMediaTypeImage;
-                        [self saveAndNotify:cfg mediaData:jpg sourceVideoPath:nil fileName:@"active_image.jpg"];
-                    });
-                    return;
-                }
-                if ([provider canLoadObjectOfClass:[UIImage class]]) {
-                    [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *err2) {
-                        UIImage *uimg = (UIImage *)object;
-                        NSData *raw = uimg ? UIImageJPEGRepresentation(uimg, 0.90) : nil;
-                        NSData *ujpg = raw ? VCamDownscaleImageDataToJPEG(raw, 1920, 0.90) : nil;
-                        if (!ujpg) return;
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
-                            cfg.enabled = YES;
-                            cfg.mediaType = VCamMediaTypeImage;
-                            [self saveAndNotify:cfg mediaData:ujpg sourceVideoPath:nil fileName:@"active_image.jpg"];
-                        });
-                    }];
-                }
-            }];
-        }
-    } else {
-        NSString *vidType = [provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]
-            ? UTTypeMovie.identifier
-            : provider.registeredTypeIdentifiers.firstObject;
-        if (vidType.length > 0) {
-            [provider loadFileRepresentationForTypeIdentifier:vidType completionHandler:^(NSURL *url, NSError *error) {
-                if (!url) return;
-                NSString *ext = url.pathExtension.length > 0 ? url.pathExtension.lowercaseString : @"mp4";
-                NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
-                VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
-                cfg.enabled = YES;
-                cfg.mediaType = VCamMediaTypeVideo;
-                BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, nil, url.path, fileName);
-                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                     CFSTR("com.vcamhide.configChanged"),
-                                                     NULL, NULL, true);
+    NSURL *imageURL = info[UIImagePickerControllerImageURL];
+    UIImage *origImage = info[UIImagePickerControllerOriginalImage];
+    NSURL *videoURL = info[UIImagePickerControllerMediaURL];
+
+    if (!_pickingVideo && (imageURL || origImage)) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *rawData = imageURL ? [NSData dataWithContentsOfURL:imageURL] : nil;
+            NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
+            if (!jpg && origImage) {
+                NSData *origData = UIImageJPEGRepresentation(origImage, 0.90);
+                jpg = origData ? VCamDownscaleImageDataToJPEG(origData, 1920, 0.90) : origData;
+            }
+            if (!jpg) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!ok) {
-                        [self showAlert:@"Không ghi được video vào bộ nhớ Global."];
-                    }
+                    [self showAlert:@"Không đọc được dữ liệu hình ảnh đã chọn."];
                     [self reloadUI];
                 });
-            }];
-        }
+                return;
+            }
+            VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+            cfg.enabled = YES;
+            cfg.mediaType = VCamMediaTypeImage;
+            BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, jpg, nil, @"active_image.jpg");
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                 CFSTR("com.vcamhide.configChanged"),
+                                                 NULL, NULL, true);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!ok) [self showAlert:@"Lưu hình ảnh thất bại (kiểm tra quyền ghi)."];
+                [self reloadUI];
+            });
+        });
+    } else if (videoURL) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *ext = videoURL.pathExtension.length > 0 ? videoURL.pathExtension.lowercaseString : @"mp4";
+            NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
+            VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+            cfg.enabled = YES;
+            cfg.mediaType = VCamMediaTypeVideo;
+            BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, nil, videoURL.path, fileName);
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                 CFSTR("com.vcamhide.configChanged"),
+                                                 NULL, NULL, true);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!ok) [self showAlert:@"Lưu video thất bại (kiểm tra quyền ghi)."];
+                [self reloadUI];
+            });
+        });
+    } else {
+        [self showAlert:@"Không lấy được file từ thư viện ảnh."];
+        [self reloadUI];
     }
 }
 

@@ -116,11 +116,12 @@
     [_enableSwitch addTarget:self action:@selector(settingChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:[self rowWithTitle:@"Bật Fake Camera" control:_enableSwitch]];
 
-    [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Hình Ảnh (Apply Image)" color:[UIColor systemBlueColor] action:@selector(pickImageTapped)]];
-    [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Video (Apply Video)" color:[UIColor systemIndigoColor] action:@selector(pickVideoTapped)]];
-
     if (_isSpringBoard) {
-        [stack addArrangedSubview:[self actionButtonWithTitle:@"Mở App VCamHide (nếu không mở được Ảnh)" color:[UIColor colorWithWhite:0.25 alpha:1.0] action:@selector(openCompanionAppTapped)]];
+        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Ảnh / Video (Mở VCamHide)" color:[UIColor systemBlueColor] action:@selector(openCompanionAppTapped)]];
+    } else {
+        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Hình Ảnh (Apply Image)" color:[UIColor systemBlueColor] action:@selector(pickImageTapped)]];
+        [stack addArrangedSubview:[self actionButtonWithTitle:@"Chọn Video (Apply Video)" color:[UIColor systemIndigoColor] action:@selector(pickVideoTapped)]];
+        [stack addArrangedSubview:[self actionButtonWithTitle:@"Mở App VCamHide" color:[UIColor colorWithWhite:0.25 alpha:1.0] action:@selector(openCompanionAppTapped)]];
     }
 
     [stack addArrangedSubview:[self actionButtonWithTitle:@"Xóa Media (Về Camera thật)" color:[UIColor systemRedColor] action:@selector(clearTapped)]];
@@ -487,37 +488,28 @@
     NSItemProvider *provider = res.itemProvider;
 
     if (!_pickingVideo) {
-        NSString *imgType = [provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]
-            ? UTTypeImage.identifier
-            : provider.registeredTypeIdentifiers.firstObject;
-        if (imgType.length > 0) {
-            [provider loadFileRepresentationForTypeIdentifier:imgType completionHandler:^(NSURL *url, NSError *error) {
-                NSData *rawData = url ? [NSData dataWithContentsOfURL:url] : nil;
-                NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
-                if (jpg) {
+        if ([provider canLoadObjectOfClass:[UIImage class]]) {
+            [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *err) {
+                UIImage *uimg = (UIImage *)obj;
+                NSData *raw = uimg ? UIImageJPEGRepresentation(uimg, 0.90) : nil;
+                NSData *ujpg = raw ? VCamDownscaleImageDataToJPEG(raw, 1920, 0.90) : nil;
+                if (ujpg) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         VCamConfig *cfg = [self activeReadableConfig];
                         cfg.enabled = YES;
                         cfg.mediaType = VCamMediaTypeImage;
-                        [self saveConfig:cfg mediaData:jpg sourceVideoPath:nil fileName:@"active_image.jpg"];
+                        [self saveConfig:cfg mediaData:ujpg sourceVideoPath:nil fileName:@"active_image.jpg"];
                     });
                     return;
                 }
-                if ([provider canLoadObjectOfClass:[UIImage class]]) {
-                    [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *err2) {
-                        UIImage *uimg = (UIImage *)obj;
-                        NSData *raw = uimg ? UIImageJPEGRepresentation(uimg, 0.90) : nil;
-                        NSData *ujpg = raw ? VCamDownscaleImageDataToJPEG(raw, 1920, 0.90) : nil;
-                        if (!ujpg) return;
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            VCamConfig *cfg = [self activeReadableConfig];
-                            cfg.enabled = YES;
-                            cfg.mediaType = VCamMediaTypeImage;
-                            [self saveConfig:cfg mediaData:ujpg sourceVideoPath:nil fileName:@"active_image.jpg"];
-                        });
-                    }];
-                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self showAlert:[NSString stringWithFormat:@"Không nạp được ảnh: %@", err.localizedDescription ?: @"Hãy chọn qua app VCamHide."]];
+                    [self refreshUI];
+                });
             }];
+        } else {
+            [self showAlert:@"Không đọc được định dạng ảnh này. Hãy chọn qua app VCamHide."];
+            [self refreshUI];
         }
     } else {
         NSString *vidType = [provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]
@@ -525,7 +517,13 @@
             : provider.registeredTypeIdentifiers.firstObject;
         if (vidType.length > 0) {
             [provider loadFileRepresentationForTypeIdentifier:vidType completionHandler:^(NSURL *url, NSError *error) {
-                if (!url) return;
+                if (!url) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self showAlert:[NSString stringWithFormat:@"Không nạp được video: %@", error.localizedDescription ?: @"Hãy chọn qua app VCamHide."]];
+                        [self refreshUI];
+                    });
+                    return;
+                }
                 NSString *ext = url.pathExtension.length > 0 ? url.pathExtension.lowercaseString : @"mp4";
                 NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
                 VCamConfig *cfg = [self activeReadableConfig];
