@@ -1,0 +1,131 @@
+name: Build RootHide DEB & Deploy Sileo Repo
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dpkg and ldid
+        run: |
+          brew install dpkg ldid
+
+      - name: Setup Theos (RootHide)
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          if [ ! -f "$HOME/theos/makefiles/package/roothide.mk" ]; then
+            rm -rf "$HOME/theos"
+            git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          fi
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build RootHide .deb package
+        run: |
+          export THEOS_PACKAGE_SCHEME=roothide
+          make clean || true
+          make package FINALPACKAGE=1
+          ls -la packages/
+
+      - name: Build Sileo APT repository
+        run: |
+          mkdir -p repo/debs
+          cp packages/*.deb repo/debs/
+          cd repo
+          dpkg-scanpackages -m debs /dev/null > Packages
+          gzip -9c Packages > Packages.gz
+          bzip2 -9c Packages > Packages.bz2
+
+          python3 - <<'EOF'
+          import hashlib, os
+
+          files = ["Packages", "Packages.gz", "Packages.bz2"]
+          lines = [
+              "Origin: VCamHide Repo",
+              "Label: VCamHide",
+              "Suite: stable",
+              "Version: 1.0",
+              "Codename: ios",
+              "Architectures: iphoneos-arm64e iphoneos-arm64",
+              "Components: main",
+              "Description: RootHide Virtual Camera Tweak Repository",
+          ]
+
+          for label, algo in [("MD5Sum", hashlib.md5), ("SHA1", hashlib.sha1), ("SHA256", hashlib.sha256)]:
+              lines.append(f"{label}:")
+              for fname in files:
+                  data = open(fname, "rb").read()
+                  digest = algo(data).hexdigest()
+                  lines.append(f" {digest} {len(data):>16} {fname}")
+
+          with open("Release", "w", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          EOF
+
+          cat > index.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="vi">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>VCamHide Sileo Repo</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f1115; color: #f3f4f6; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+              .card { background: #181b22; border: 1px solid #2a2f3a; border-radius: 16px; padding: 28px; max-width: 420px; width: 90%; text-align: center; }
+              h1 { margin: 0 0 8px; font-size: 24px; }
+              p { color: #9ca3af; font-size: 14px; line-height: 1.5; }
+              .btn { display: inline-block; margin-top: 16px; padding: 12px 22px; border-radius: 12px; background: #2563eb; color: #fff; text-decoration: none; font-weight: 600; }
+              code { display: block; margin-top: 14px; padding: 10px; background: #0b0d10; border-radius: 8px; font-size: 12px; word-break: break-all; color: #93c5fd; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>VCamHide (RootHide)</h1>
+              <p>Tweak Fake Camera iOS hỗ trợ áp dụng hình ảnh &amp; video lặp cho RootHide.</p>
+              <a id="sileoBtn" class="btn" href="#">Thêm nguồn vào Sileo</a>
+              <code id="repoUrl"></code>
+            </div>
+            <script>
+              const baseUrl = window.location.href.replace(/index\.html$/, "");
+              document.getElementById("repoUrl").textContent = baseUrl;
+              document.getElementById("sileoBtn").href = "sileo://source/" + baseUrl;
+            </script>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: repo
+
+      - name: Upload .deb workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCamHide-RootHide-deb
+          path: packages/*.deb
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

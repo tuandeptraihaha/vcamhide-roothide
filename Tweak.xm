@@ -1,0 +1,293 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
+#import "VCamEngine.h"
+#import "VCamOverlay.h"
+
+// ============================================================================
+// 1. Dynamic hooking of AVCaptureVideoDataOutputSampleBufferDelegate
+// ============================================================================
+
+static os_unfair_lock gDelegateHookLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NSValue *> *gOriginalSampleBufferIMPs = nil;
+
+typedef void (*CaptureSampleBufferIMP)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
+
+static void VCamHookedDidOutputSampleBuffer(id self,
+                                            SEL _cmd,
+                                            AVCaptureOutput *output,
+                                            CMSampleBufferRef sampleBuffer,
+                                            AVCaptureConnection *connection) {
+    CaptureSampleBufferIMP origIMP = NULL;
+    Class cls = [self class];
+    os_unfair_lock_lock(&gDelegateHookLock);
+    while (cls && !origIMP) {
+        NSValue *val = gOriginalSampleBufferIMPs[NSStringFromClass(cls)];
+        if (val) {
+            origIMP = (CaptureSampleBufferIMP)[val pointerValue];
+            break;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+
+    if (!origIMP) return;
+
+    if ([[VCamEngine shared] isEnabled]) {
+        CMSampleBufferRef replaced = [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:sampleBuffer];
+        if (replaced) {
+            origIMP(self, _cmd, output, replaced, connection);
+            CFRelease(replaced);
+            return;
+        }
+    }
+    origIMP(self, _cmd, output, sampleBuffer, connection);
+}
+
+static void VCamInstallDelegateHookIfNeeded(id delegate) {
+    if (!delegate) return;
+    SEL sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+    if (![delegate respondsToSelector:sel]) return;
+
+    Class cls = [delegate class];
+    NSString *clsName = NSStringFromClass(cls);
+    if (!clsName) return;
+
+    os_unfair_lock_lock(&gDelegateHookLock);
+    if (!gOriginalSampleBufferIMPs) {
+        gOriginalSampleBufferIMPs = [NSMutableDictionary dictionary];
+    }
+    if (!gOriginalSampleBufferIMPs[clsName]) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            IMP orig = method_getImplementation(m);
+            if (orig != (IMP)VCamHookedDidOutputSampleBuffer) {
+                gOriginalSampleBufferIMPs[clsName] = [NSValue valueWithPointer:(const void *)orig];
+                class_replaceMethod(cls, sel, (IMP)VCamHookedDidOutputSampleBuffer, method_getTypeEncoding(m));
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+}
+
+%hook AVCaptureVideoDataOutput
+
+- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)sampleBufferDelegate
+                          queue:(dispatch_queue_t)sampleBufferCallbackQueue {
+    VCamInstallDelegateHookIfNeeded(sampleBufferDelegate);
+    %orig;
+}
+
+%end
+
+// ============================================================================
+// 2. AVCapturePhoto replacement (still photo capture)
+// ============================================================================
+
+static const void *kVCamPhotoPBKey = &kVCamPhotoPBKey;
+static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
+
+%hook AVCapturePhoto
+
+- (NSData *)fileDataRepresentation {
+    if ([[VCamEngine shared] isEnabled]) {
+        NSData *jpg = [[VCamEngine shared] currentJPEGDataWithQuality:0.95];
+        if (jpg) return jpg;
+    }
+    return %orig;
+}
+
+- (NSData *)fileDataRepresentationWithCustomizer:(id)customizer {
+    if ([[VCamEngine shared] isEnabled]) {
+        NSData *jpg = [[VCamEngine shared] currentJPEGDataWithQuality:0.95];
+        if (jpg) return jpg;
+    }
+    return %orig;
+}
+
+- (CVPixelBufferRef)pixelBuffer {
+    if ([[VCamEngine shared] isEnabled]) {
+        CVPixelBufferRef orig = %orig;
+        size_t w = orig ? CVPixelBufferGetWidth(orig) : 0;
+        size_t h = orig ? CVPixelBufferGetHeight(orig) : 0;
+        CVPixelBufferRef fake = [[VCamEngine shared] copyCurrentBGRAPixelBufferForWidth:w height:h];
+        if (fake) {
+            objc_setAssociatedObject(self, kVCamPhotoPBKey, CFBridgingRelease(fake), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return fake;
+        }
+    }
+    return %orig;
+}
+
+- (CGImageRef)CGImageRepresentation {
+    if ([[VCamEngine shared] isEnabled]) {
+        CGImageRef fake = [[VCamEngine shared] copyCurrentCGImageForSize:CGSizeZero];
+        if (fake) {
+            objc_setAssociatedObject(self, kVCamPhotoCGKey, CFBridgingRelease(fake), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return fake;
+        }
+    }
+    return %orig;
+}
+
+- (CGImageRef)previewCGImageRepresentation {
+    if ([[VCamEngine shared] isEnabled]) {
+        CGImageRef fake = [[VCamEngine shared] copyCurrentCGImageForSize:CGSizeZero];
+        if (fake) {
+            objc_setAssociatedObject(self, kVCamPhotoCGKey, CFBridgingRelease(fake), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return fake;
+        }
+    }
+    return %orig;
+}
+
+%end
+
+// ============================================================================
+// 3. AVCaptureVideoPreviewLayer live preview overlay
+// ============================================================================
+
+@interface VCamPreviewCoordinator : NSObject
++ (instancetype)shared;
+- (void)registerPreviewLayer:(AVCaptureVideoPreviewLayer *)layer;
+@end
+
+@implementation VCamPreviewCoordinator {
+    NSHashTable<AVCaptureVideoPreviewLayer *> *_layers;
+    CADisplayLink *_displayLink;
+}
+
++ (instancetype)shared {
+    static VCamPreviewCoordinator *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[VCamPreviewCoordinator alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _layers = [NSHashTable weakObjectsHashTable];
+    }
+    return self;
+}
+
+- (void)registerPreviewLayer:(AVCaptureVideoPreviewLayer *)layer {
+    if (!layer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![_layers containsObject:layer]) {
+            [_layers addObject:layer];
+        }
+        [self ensureOverlaySublayerOn:layer];
+        if (!_displayLink) {
+            _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+            _displayLink.preferredFramesPerSecond = 30;
+            [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+    });
+}
+
+- (CALayer *)ensureOverlaySublayerOn:(AVCaptureVideoPreviewLayer *)preview {
+    static const void *kOverlayLayerKey = &kOverlayLayerKey;
+    CALayer *overlay = objc_getAssociatedObject(preview, kOverlayLayerKey);
+    if (!overlay) {
+        overlay = [CALayer layer];
+        overlay.hidden = YES;
+        overlay.masksToBounds = YES;
+        [preview addSublayer:overlay];
+        objc_setAssociatedObject(preview, kOverlayLayerKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    overlay.frame = preview.bounds;
+    if ([preview.videoGravity isEqualToString:AVLayerVideoGravityResizeAspect]) {
+        overlay.contentsGravity = kCAGravityResizeAspect;
+    } else if ([preview.videoGravity isEqualToString:AVLayerVideoGravityResize]) {
+        overlay.contentsGravity = kCAGravityResize;
+    } else {
+        overlay.contentsGravity = kCAGravityResizeAspectFill;
+    }
+    return overlay;
+}
+
+- (void)tick {
+    NSArray<AVCaptureVideoPreviewLayer *> *all = _layers.allObjects;
+    if (all.count == 0) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+        return;
+    }
+
+    BOOL enabled = [[VCamEngine shared] isEnabled];
+    CGImageRef frame = NULL;
+    if (enabled) {
+        frame = [[VCamEngine shared] copyCurrentCGImageForSize:CGSizeMake(720, 1280)];
+    }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (AVCaptureVideoPreviewLayer *preview in all) {
+        CALayer *overlay = [self ensureOverlaySublayerOn:preview];
+        if (enabled && frame) {
+            overlay.hidden = NO;
+            overlay.contents = (__bridge id)frame;
+            if (overlay.superlayer == preview && preview.sublayers.lastObject != overlay) {
+                [preview addSublayer:overlay];
+            }
+        } else {
+            overlay.hidden = YES;
+            overlay.contents = nil;
+        }
+    }
+    [CATransaction commit];
+
+    if (frame) {
+        CGImageRelease(frame);
+    }
+}
+
+@end
+
+%hook AVCaptureVideoPreviewLayer
+
+- (instancetype)initWithSession:(AVCaptureSession *)session {
+    self = %orig;
+    if (self) {
+        [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
+    }
+    return self;
+}
+
+- (void)setSession:(AVCaptureSession *)session {
+    %orig;
+    [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
+}
+
+- (void)layoutSublayers {
+    %orig;
+    [[VCamPreviewCoordinator shared] registerPreviewLayer:self];
+}
+
+%end
+
+// ============================================================================
+// 4. Attach floating control button on app key UIWindow
+// ============================================================================
+
+%hook UIWindow
+
+- (void)makeKeyAndVisible {
+    %orig;
+    [[VCamOverlayManager shared] attachToWindowIfNeeded:self];
+}
+
+- (void)becomeKeyWindow {
+    %orig;
+    [[VCamOverlayManager shared] attachToWindowIfNeeded:self];
+}
+
+%end

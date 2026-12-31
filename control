@@ -1,0 +1,9 @@
+Package: com.vcamhide.tweak
+Name: VCamHide
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: RootHide iOS virtual camera tweak supporting custom images and looping videos with an in-app picker and companion app.
+Maintainer: tuandeptraihaha
+Author: tuandeptraihaha
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 15.0)
