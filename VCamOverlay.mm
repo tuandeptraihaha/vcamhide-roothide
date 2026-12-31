@@ -318,7 +318,15 @@
                          scope];
 
     [[VCamEngine shared] reloadConfig];
-    _previewBox.image = [[VCamEngine shared] currentUIImage];
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[VCamEngine shared] renderPreviewThumbnailForSize:CGSizeMake(400, 400) completion:^(UIImage *img) {
+            __strong __typeof__(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) {
+                strongSelf->_previewBox.image = img;
+            }
+        }];
+    });
 }
 
 - (void)showAlert:(NSString *)msg {
@@ -328,36 +336,42 @@
 }
 
 - (void)saveConfig:(VCamConfig *)cfg mediaData:(NSData *)mediaData sourceVideoPath:(NSString *)srcVideo fileName:(NSString *)fileName {
-    BOOL ok = NO;
+    _statusLabel.text = @"Đang lưu và áp dụng...";
     cfg.updatedAt = NSDate.date.timeIntervalSince1970;
-    if (_isSpringBoard) {
-        ok = VCamSaveGlobalConfigAndMedia(cfg, mediaData, srcVideo, fileName);
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             CFSTR("com.vcamhide.configChanged"),
-                                             NULL, NULL, true);
-    } else {
-        NSString *localDir = VCamLocalDirectory();
-        if (mediaData || srcVideo.length > 0) {
-            VCamClearMediaInDirectory(localDir);
-            if (fileName.length > 0) {
-                NSString *dest = [localDir stringByAppendingPathComponent:fileName];
-                if (mediaData) {
-                    if ([mediaData writeToFile:dest atomically:YES]) cfg.mediaFilePath = dest;
-                } else if (srcVideo.length > 0) {
-                    [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
-                    if ([[NSFileManager defaultManager] copyItemAtPath:srcVideo toPath:dest error:nil]) cfg.mediaFilePath = dest;
+    BOOL isSB = _isSpringBoard;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = NO;
+        if (isSB) {
+            ok = VCamSaveGlobalConfigAndMedia(cfg, mediaData, srcVideo, fileName);
+            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                 CFSTR("com.vcamhide.configChanged"),
+                                                 NULL, NULL, true);
+        } else {
+            NSString *localDir = VCamLocalDirectory();
+            if (mediaData || srcVideo.length > 0) {
+                VCamClearMediaInDirectory(localDir);
+                if (fileName.length > 0) {
+                    NSString *dest = [localDir stringByAppendingPathComponent:fileName];
+                    if (mediaData) {
+                        if ([mediaData writeToFile:dest atomically:YES]) cfg.mediaFilePath = dest;
+                    } else if (srcVideo.length > 0) {
+                        [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+                        if ([[NSFileManager defaultManager] copyItemAtPath:srcVideo toPath:dest error:nil]) cfg.mediaFilePath = dest;
+                    }
                 }
             }
+            ok = VCamSaveConfig(cfg, localDir);
         }
-        ok = VCamSaveConfig(cfg, localDir);
-    }
 
-    if (!ok) {
-        [self showAlert:@"Không thể lưu cấu hình vào bộ nhớ. Hãy thử mở trực tiếp app VCamHide."];
-    }
-    [[VCamEngine shared] reloadConfig];
-    [self refreshUI];
-    if (self.onConfigChanged) self.onConfigChanged();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                [self showAlert:@"Không thể lưu cấu hình vào bộ nhớ. Hãy thử mở trực tiếp app VCamHide."];
+            }
+            [self refreshUI];
+            if (self.onConfigChanged) self.onConfigChanged();
+        });
+    });
 }
 
 - (void)settingChanged {
@@ -469,6 +483,7 @@
     PHPickerResult *res = results.firstObject;
     if (!res) return;
 
+    _statusLabel.text = @"Đang xử lý media...";
     NSItemProvider *provider = res.itemProvider;
 
     if (!_pickingVideo) {
@@ -478,8 +493,7 @@
         if (imgType.length > 0) {
             [provider loadFileRepresentationForTypeIdentifier:imgType completionHandler:^(NSURL *url, NSError *error) {
                 NSData *rawData = url ? [NSData dataWithContentsOfURL:url] : nil;
-                UIImage *img = rawData ? [UIImage imageWithData:rawData] : nil;
-                NSData *jpg = img ? UIImageJPEGRepresentation(img, 0.95) : nil;
+                NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
                 if (jpg) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         VCamConfig *cfg = [self activeReadableConfig];
@@ -492,7 +506,8 @@
                 if ([provider canLoadObjectOfClass:[UIImage class]]) {
                     [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *err2) {
                         UIImage *uimg = (UIImage *)obj;
-                        NSData *ujpg = uimg ? UIImageJPEGRepresentation(uimg, 0.95) : nil;
+                        NSData *raw = uimg ? UIImageJPEGRepresentation(uimg, 0.90) : nil;
+                        NSData *ujpg = raw ? VCamDownscaleImageDataToJPEG(raw, 1920, 0.90) : nil;
                         if (!ujpg) return;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             VCamConfig *cfg = [self activeReadableConfig];
@@ -513,17 +528,35 @@
                 if (!url) return;
                 NSString *ext = url.pathExtension.length > 0 ? url.pathExtension.lowercaseString : @"mp4";
                 NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
-                NSString *tmpCopy = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
-                [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
-                if ([[NSFileManager defaultManager] copyItemAtPath:url.path toPath:tmpCopy error:nil]) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        VCamConfig *cfg = [self activeReadableConfig];
-                        cfg.enabled = YES;
-                        cfg.mediaType = VCamMediaTypeVideo;
-                        [self saveConfig:cfg mediaData:nil sourceVideoPath:tmpCopy fileName:fileName];
-                        [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
-                    });
+                VCamConfig *cfg = [self activeReadableConfig];
+                cfg.enabled = YES;
+                cfg.mediaType = VCamMediaTypeVideo;
+                cfg.updatedAt = NSDate.date.timeIntervalSince1970;
+
+                BOOL ok = NO;
+                if (_isSpringBoard) {
+                    ok = VCamSaveGlobalConfigAndMedia(cfg, nil, url.path, fileName);
+                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                         CFSTR("com.vcamhide.configChanged"),
+                                                         NULL, NULL, true);
+                } else {
+                    NSString *localDir = VCamLocalDirectory();
+                    VCamClearMediaInDirectory(localDir);
+                    NSString *dest = [localDir stringByAppendingPathComponent:fileName];
+                    [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+                    if ([[NSFileManager defaultManager] copyItemAtPath:url.path toPath:dest error:nil]) {
+                        cfg.mediaFilePath = dest;
+                    }
+                    ok = VCamSaveConfig(cfg, localDir);
                 }
+
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!ok) {
+                        [self showAlert:@"Không thể lưu video vào bộ nhớ."];
+                    }
+                    [self refreshUI];
+                    if (self.onConfigChanged) self.onConfigChanged();
+                });
             }];
         }
     }

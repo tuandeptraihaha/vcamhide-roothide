@@ -306,29 +306,45 @@
     _offsetLabel.text = [NSString stringWithFormat:@"X: %+.2f | Y: %+.2f", cfg.offsetX, cfg.offsetY];
 
     NSString *mediaText = @"Chưa có media";
-    _previewView.image = nil;
-
     if (cfg.mediaType == VCamMediaTypeImage && cfg.mediaFilePath.length > 0) {
         mediaText = @"Hình ảnh đã nạp";
-        UIImage *raw = [UIImage imageWithContentsOfFile:cfg.mediaFilePath];
-        _previewView.image = [self renderPreviewImage:raw config:cfg];
     } else if (cfg.mediaType == VCamMediaTypeVideo && cfg.mediaFilePath.length > 0) {
         mediaText = @"Video đã nạp (tự động lặp)";
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:cfg.mediaFilePath] options:nil];
-        AVAssetImageGenerator *gen = [[AVAssetImageGenerator alloc] initWithAsset:asset];
-        gen.appliesPreferredTrackTransform = YES;
-        CGImageRef cg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
-        if (cg) {
-            UIImage *raw = [UIImage imageWithCGImage:cg];
-            CGImageRelease(cg);
-            _previewView.image = [self renderPreviewImage:raw config:cfg];
-        }
+    } else {
+        _previewView.image = nil;
     }
 
     _statusLabel.text = [NSString stringWithFormat:@"Trạng thái: %@ • %@\nJBRoot: %@",
                          cfg.enabled ? @"ĐANG BẬT" : @"ĐANG TẮT",
                          mediaText,
                          VCamGetJBRoot().length > 0 ? VCamGetJBRoot() : @"(Rootless/Default)"];
+
+    if (cfg.mediaType != VCamMediaTypeNone && cfg.mediaFilePath.length > 0) {
+        NSTimeInterval expectedTs = cfg.updatedAt;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UIImage *rendered = nil;
+            if (cfg.mediaType == VCamMediaTypeImage) {
+                UIImage *raw = [UIImage imageWithContentsOfFile:cfg.mediaFilePath];
+                rendered = [self renderPreviewImage:raw config:cfg];
+            } else if (cfg.mediaType == VCamMediaTypeVideo) {
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:cfg.mediaFilePath] options:nil];
+                AVAssetImageGenerator *gen = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+                gen.appliesPreferredTrackTransform = YES;
+                gen.maximumSize = CGSizeMake(600, 600);
+                CGImageRef cg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
+                if (cg) {
+                    UIImage *raw = [UIImage imageWithCGImage:cg];
+                    CGImageRelease(cg);
+                    rendered = [self renderPreviewImage:raw config:cfg];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (VCamLoadGlobalOnlyConfig().updatedAt == expectedTs) {
+                    _previewView.image = rendered;
+                }
+            });
+        });
+    }
 }
 
 - (void)showAlert:(NSString *)msg {
@@ -338,14 +354,19 @@
 }
 
 - (void)saveAndNotify:(VCamConfig *)cfg mediaData:(NSData *)mediaData sourceVideoPath:(NSString *)srcVideo fileName:(NSString *)fileName {
-    BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, mediaData, srcVideo, fileName);
-    if (!ok) {
-        [self showAlert:@"Không ghi được cấu hình Global (kiểm tra quyền ghi RootHide)."];
-    }
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                         CFSTR("com.vcamhide.configChanged"),
-                                         NULL, NULL, true);
-    [self reloadUI];
+    _statusLabel.text = @"Đang lưu và áp dụng...";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, mediaData, srcVideo, fileName);
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFSTR("com.vcamhide.configChanged"),
+                                             NULL, NULL, true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                [self showAlert:@"Không ghi được cấu hình Global (kiểm tra quyền ghi RootHide)."];
+            }
+            [self reloadUI];
+        });
+    });
 }
 
 - (void)settingsChanged {
@@ -439,6 +460,7 @@
     PHPickerResult *res = results.firstObject;
     if (!res) return;
 
+    _statusLabel.text = @"Đang xử lý media...";
     NSItemProvider *provider = res.itemProvider;
 
     if (!_pickingVideo) {
@@ -448,8 +470,7 @@
         if (imgType.length > 0) {
             [provider loadFileRepresentationForTypeIdentifier:imgType completionHandler:^(NSURL *url, NSError *error) {
                 NSData *rawData = url ? [NSData dataWithContentsOfURL:url] : nil;
-                UIImage *img = rawData ? [UIImage imageWithData:rawData] : nil;
-                NSData *jpg = img ? UIImageJPEGRepresentation(img, 0.95) : nil;
+                NSData *jpg = rawData ? VCamDownscaleImageDataToJPEG(rawData, 1920, 0.90) : nil;
                 if (jpg) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
@@ -462,7 +483,8 @@
                 if ([provider canLoadObjectOfClass:[UIImage class]]) {
                     [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *err2) {
                         UIImage *uimg = (UIImage *)object;
-                        NSData *ujpg = uimg ? UIImageJPEGRepresentation(uimg, 0.95) : nil;
+                        NSData *raw = uimg ? UIImageJPEGRepresentation(uimg, 0.90) : nil;
+                        NSData *ujpg = raw ? VCamDownscaleImageDataToJPEG(raw, 1920, 0.90) : nil;
                         if (!ujpg) return;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
@@ -483,17 +505,19 @@
                 if (!url) return;
                 NSString *ext = url.pathExtension.length > 0 ? url.pathExtension.lowercaseString : @"mp4";
                 NSString *fileName = [NSString stringWithFormat:@"active_video.%@", ext];
-                NSString *tmpCopy = [NSTemporaryDirectory() stringByAppendingPathComponent:fileName];
-                [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
-                if ([[NSFileManager defaultManager] copyItemAtPath:url.path toPath:tmpCopy error:nil]) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
-                        cfg.enabled = YES;
-                        cfg.mediaType = VCamMediaTypeVideo;
-                        [self saveAndNotify:cfg mediaData:nil sourceVideoPath:tmpCopy fileName:fileName];
-                        [[NSFileManager defaultManager] removeItemAtPath:tmpCopy error:nil];
-                    });
-                }
+                VCamConfig *cfg = VCamLoadGlobalOnlyConfig();
+                cfg.enabled = YES;
+                cfg.mediaType = VCamMediaTypeVideo;
+                BOOL ok = VCamSaveGlobalConfigAndMedia(cfg, nil, url.path, fileName);
+                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                     CFSTR("com.vcamhide.configChanged"),
+                                                     NULL, NULL, true);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!ok) {
+                        [self showAlert:@"Không ghi được video vào bộ nhớ Global."];
+                    }
+                    [self reloadUI];
+                });
             }];
         }
     }

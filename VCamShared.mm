@@ -1,4 +1,6 @@
 #import "VCamShared.h"
+#import <ImageIO/ImageIO.h>
+#import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <sys/stat.h>
 
@@ -252,4 +254,25 @@ void VCamClearMediaInDirectory(NSString *directory) {
             [fm removeItemAtPath:path error:nil];
         }
     }
+}
+
+NSData *VCamDownscaleImageDataToJPEG(NSData *rawData, NSUInteger maxPixelSize, CGFloat quality) {
+    if (rawData.length == 0) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)rawData, NULL);
+    if (!src) return nil;
+
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceShouldCacheImmediately: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixelSize > 0 ? maxPixelSize : 1920)
+    };
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!thumb) return nil;
+
+    UIImage *img = [UIImage imageWithCGImage:thumb];
+    CGImageRelease(thumb);
+    if (!img) return nil;
+    return UIImageJPEGRepresentation(img, quality);
 }

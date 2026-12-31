@@ -111,8 +111,15 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     size_t _outPoolW;
     size_t _outPoolH;
     OSType _outPoolFmt;
-        CGImageRef _cachedStaticCGImage;
+    CGImageRef _cachedStaticCGImage;
     CGSize _cachedStaticCGSize;
+
+    NSString *_activeVideoPath;
+    dispatch_queue_t _previewQueue;
+    CGImageRef _latestPreviewCG;
+    CGSize _latestPreviewSize;
+    BOOL _previewRenderInFlight;
+    BOOL _previewDirty;
 }
 
 + (instancetype)shared {
@@ -131,6 +138,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         _ciContext = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
         _srgbColorSpace = CGColorSpaceCreateDeviceRGB();
         _decoderQueue = dispatch_queue_create("com.vcamhide.decoder", DISPATCH_QUEUE_SERIAL);
+        _previewQueue = dispatch_queue_create("com.vcamhide.preview", DISPATCH_QUEUE_SERIAL);
         _videoPreferredTransform = CGAffineTransformIdentity;
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -154,6 +162,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     if (_bgraPool) CVPixelBufferPoolRelease(_bgraPool);
     if (_outPool) CVPixelBufferPoolRelease(_outPool);
     if (_cachedStaticCGImage) CGImageRelease(_cachedStaticCGImage);
+    if (_latestPreviewCG) CGImageRelease(_latestPreviewCG);
     if (_srgbColorSpace) CGColorSpaceRelease(_srgbColorSpace);
 }
 
@@ -190,11 +199,28 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
 - (void)reloadConfig {
     VCamConfig *newCfg = VCamLoadEffectiveConfig();
 
+    BOOL keepRunningVideo = NO;
+    os_unfair_lock_lock(&_lock);
+    if (newCfg.enabled &&
+        newCfg.mediaType == VCamMediaTypeVideo &&
+        newCfg.mediaFilePath.length > 0 &&
+        _videoLoopActive &&
+        [_activeVideoPath isEqualToString:newCfg.mediaFilePath]) {
+        keepRunningVideo = YES;
+        _config = newCfg;
+        _previewDirty = YES;
+    }
+    os_unfair_lock_unlock(&_lock);
+    if (keepRunningVideo) {
+        return;
+    }
+
     [self stopVideoDecoder];
 
     os_unfair_lock_lock(&_lock);
     _config = newCfg;
     _staticImage = nil;
+    _activeVideoPath = nil;
     if (_latestVideoPixelBuffer) {
         CVPixelBufferRelease(_latestVideoPixelBuffer);
         _latestVideoPixelBuffer = NULL;
@@ -203,7 +229,13 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         CGImageRelease(_cachedStaticCGImage);
         _cachedStaticCGImage = NULL;
     }
+    if (_latestPreviewCG) {
+        CGImageRelease(_latestPreviewCG);
+        _latestPreviewCG = NULL;
+    }
     _cachedStaticCGSize = CGSizeZero;
+    _latestPreviewSize = CGSizeZero;
+    _previewDirty = YES;
     _videoPreferredTransform = CGAffineTransformIdentity;
     os_unfair_lock_unlock(&_lock);
 
@@ -212,20 +244,29 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     }
 
     if (newCfg.mediaType == VCamMediaTypeImage) {
-        UIImage *img = [UIImage imageWithContentsOfFile:newCfg.mediaFilePath];
-        if (img && img.CGImage) {
-            CGImagePropertyOrientation cgOrient = VCamCGImageOrientationFromUIImageOrientation(img.imageOrientation);
-            CIImage *ci = [CIImage imageWithCGImage:img.CGImage];
-            ci = [ci imageByApplyingCGOrientation:cgOrient];
-            CGRect ext = ci.extent;
-            if (!CGRectIsEmpty(ext)) {
-                ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+        NSString *imgPath = newCfg.mediaFilePath;
+        dispatch_async(_previewQueue, ^{
+            UIImage *img = [UIImage imageWithContentsOfFile:imgPath];
+            if (img && img.CGImage) {
+                CGImagePropertyOrientation cgOrient = VCamCGImageOrientationFromUIImageOrientation(img.imageOrientation);
+                CIImage *ci = [CIImage imageWithCGImage:img.CGImage];
+                ci = [ci imageByApplyingCGOrientation:cgOrient];
+                CGRect ext = ci.extent;
+                if (!CGRectIsEmpty(ext)) {
+                    ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+                }
+                os_unfair_lock_lock(&_lock);
+                if ([_config.mediaFilePath isEqualToString:imgPath]) {
+                    _staticImage = ci;
+                    _previewDirty = YES;
+                }
+                os_unfair_lock_unlock(&_lock);
             }
-            os_unfair_lock_lock(&_lock);
-            _staticImage = ci;
-            os_unfair_lock_unlock(&_lock);
-        }
+        });
     } else if (newCfg.mediaType == VCamMediaTypeVideo) {
+        os_unfair_lock_lock(&_lock);
+        _activeVideoPath = [newCfg.mediaFilePath copy];
+        os_unfair_lock_unlock(&_lock);
         [self startVideoDecoderWithPath:newCfg.mediaFilePath];
     }
 }
@@ -295,6 +336,7 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
                 CVPixelBufferRelease(_latestVideoPixelBuffer);
             }
             _latestVideoPixelBuffer = pb;
+            _previewDirty = YES;
             os_unfair_lock_unlock(&_lock);
         }
         CFRelease(sample);
@@ -576,6 +618,53 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         os_unfair_lock_unlock(&_lock);
     }
     return cg;
+}
+
+- (nullable CGImageRef)copyLatestPreviewCGImageForSize:(CGSize)targetSize CF_RETURNS_RETAINED {
+    os_unfair_lock_lock(&_lock);
+    BOOL needRender = (_latestPreviewCG == NULL ||
+                       _previewDirty ||
+                       fabs(_latestPreviewSize.width - targetSize.width) >= 2.0 ||
+                       fabs(_latestPreviewSize.height - targetSize.height) >= 2.0);
+    BOOL shouldLaunch = needRender && !_previewRenderInFlight;
+    if (shouldLaunch) {
+        _previewRenderInFlight = YES;
+        _previewDirty = NO;
+    }
+    CGImageRef ret = _latestPreviewCG ? CGImageRetain(_latestPreviewCG) : NULL;
+    os_unfair_lock_unlock(&_lock);
+
+    if (shouldLaunch) {
+        dispatch_async(_previewQueue, ^{
+            CGImageRef rendered = [self copyCurrentCGImageForSize:targetSize];
+            os_unfair_lock_lock(&_lock);
+            if (rendered) {
+                if (_latestPreviewCG) CGImageRelease(_latestPreviewCG);
+                _latestPreviewCG = rendered;
+                _latestPreviewSize = targetSize;
+            } else {
+                _previewDirty = YES;
+            }
+            _previewRenderInFlight = NO;
+            os_unfair_lock_unlock(&_lock);
+        });
+    }
+    return ret;
+}
+
+- (void)renderPreviewThumbnailForSize:(CGSize)size completion:(void (^)(UIImage * _Nullable image))completion {
+    if (!completion) return;
+    dispatch_async(_previewQueue, ^{
+        CGImageRef cg = [self copyCurrentCGImageForSize:size];
+        UIImage *img = nil;
+        if (cg) {
+            img = [UIImage imageWithCGImage:cg];
+            CGImageRelease(cg);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(img);
+        });
+    });
 }
 
 - (nullable UIImage *)currentUIImage {

@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)syncAndReloadAsync;
 - (nullable CMSampleBufferRef)copyReplacedSampleBufferFromSampleBuffer:(CMSampleBufferRef)origBuffer CF_RETURNS_RETAINED;
 - (nullable CGImageRef)copyCurrentCGImageForSize:(CGSize)targetSize CF_RETURNS_RETAINED;
+- (nullable CGImageRef)copyLatestPreviewCGImageForSize:(CGSize)targetSize CF_RETURNS_RETAINED;
+- (void)renderPreviewThumbnailForSize:(CGSize)size completion:(void (^)(UIImage * _Nullable image))completion;
 - (nullable UIImage *)currentUIImage;
 - (nullable NSData *)currentJPEGDataWithQuality:(CGFloat)quality;
 - (nullable CVPixelBufferRef)copyCurrentBGRAPixelBufferForWidth:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;

@@ -343,9 +343,15 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
     for (AVCaptureVideoPreviewLayer *preview in all) {
         CALayer *overlay = [self ensureOverlaySublayerOn:preview];
         if (enabled && preview.bounds.size.width > 1 && preview.bounds.size.height > 1) {
-            CGSize sz = CGSizeMake(MIN(1080, preview.bounds.size.width * 2.0),
-                                   MIN(1920, preview.bounds.size.height * 2.0));
-            CGImageRef frame = [[VCamEngine shared] copyCurrentCGImageForSize:sz];
+            CGFloat aspect = preview.bounds.size.width / preview.bounds.size.height;
+            CGFloat maxH = 720.0;
+            CGFloat w = round(maxH * aspect);
+            if (w > 720.0) {
+                w = 720.0;
+                maxH = round(720.0 / MAX(0.1, aspect));
+            }
+            CGSize sz = CGSizeMake(MAX(64.0, w), MAX(64.0, maxH));
+            CGImageRef frame = [[VCamEngine shared] copyLatestPreviewCGImageForSize:sz];
             if (frame) {
                 overlay.hidden = NO;
                 overlay.contents = (__bridge id)frame;
