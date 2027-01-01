@@ -120,6 +120,8 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     CGSize _latestPreviewSize;
     BOOL _previewRenderInFlight;
     BOOL _previewDirty;
+    uint64_t _replacedFrameCount;
+    uint64_t _replacedPhotoCount;
 }
 
 + (instancetype)shared {
@@ -178,6 +180,26 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     VCamConfig *cfg = _config;
     os_unfair_lock_unlock(&_lock);
     return cfg;
+}
+
+- (uint64_t)replacedFrameCount {
+    os_unfair_lock_lock(&_lock);
+    uint64_t c = _replacedFrameCount;
+    os_unfair_lock_unlock(&_lock);
+    return c;
+}
+
+- (uint64_t)replacedPhotoCount {
+    os_unfair_lock_lock(&_lock);
+    uint64_t c = _replacedPhotoCount;
+    os_unfair_lock_unlock(&_lock);
+    return c;
+}
+
+- (void)incrementPhotoCount {
+    os_unfair_lock_lock(&_lock);
+    _replacedPhotoCount++;
+    os_unfair_lock_unlock(&_lock);
 }
 
 - (void)syncAndReloadAsync {
@@ -497,10 +519,12 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     CIImage *finalImg = [self transformImage:src toSize:CGSizeMake((CGFloat)width, (CGFloat)height) config:cfg];
 
     if (fmt == kCVPixelFormatType_32BGRA) {
+        os_unfair_lock_lock(&_lock);
         CVPixelBufferPoolRef pool = [self poolForBGRADimensions:width height:height];
-        if (!pool) return NULL;
         CVPixelBufferRef outPB = NULL;
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPB) != kCVReturnSuccess || !outPB) {
+        CVReturn poolRes = pool ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outPB) : kCVReturnError;
+        os_unfair_lock_unlock(&_lock);
+        if (poolRes != kCVReturnSuccess || !outPB) {
             return NULL;
         }
         [_ciContext render:finalImg
@@ -516,17 +540,17 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
         OSType targetNV12Fmt = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
             ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        os_unfair_lock_lock(&_lock);
         CVPixelBufferPoolRef bgraPool = [self poolForBGRADimensions:width height:height];
         CVPixelBufferPoolRef nv12Pool = [self poolForOutputDimensions:width height:height format:targetNV12Fmt];
-        if (!bgraPool || !nv12Pool) return NULL;
-
         CVPixelBufferRef bgraPB = NULL;
         CVPixelBufferRef nv12PB = NULL;
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, bgraPool, &bgraPB) != kCVReturnSuccess || !bgraPB) {
-            return NULL;
-        }
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, nv12Pool, &nv12PB) != kCVReturnSuccess || !nv12PB) {
-            CVPixelBufferRelease(bgraPB);
+        CVReturn r1 = bgraPool ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, bgraPool, &bgraPB) : kCVReturnError;
+        CVReturn r2 = (r1 == kCVReturnSuccess && nv12Pool) ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, nv12Pool, &nv12PB) : kCVReturnError;
+        os_unfair_lock_unlock(&_lock);
+        if (r1 != kCVReturnSuccess || !bgraPB || r2 != kCVReturnSuccess || !nv12PB) {
+            if (bgraPB) CVPixelBufferRelease(bgraPB);
+            if (nv12PB) CVPixelBufferRelease(nv12PB);
             return NULL;
         }
 
@@ -587,6 +611,9 @@ static void VCamDarwinConfigChangedCallback(CFNotificationCenterRef center,
     }
     if (outSample) {
         CMSetAttachment(outSample, CFSTR("VCamReplaced"), kCFBooleanTrue, kCMAttachmentMode_ShouldNotPropagate);
+        os_unfair_lock_lock(&_lock);
+        _replacedFrameCount++;
+        os_unfair_lock_unlock(&_lock);
     }
     return outSample;
 }

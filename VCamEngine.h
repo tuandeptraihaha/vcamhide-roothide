@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, readonly) BOOL isEnabled;
 @property (nonatomic, readonly) VCamConfig *activeConfig;
+@property (nonatomic, readonly) uint64_t replacedFrameCount;
+@property (nonatomic, readonly) uint64_t replacedPhotoCount;
+
+- (void)incrementPhotoCount;
 
 - (void)reloadConfig;
 - (void)syncAndReloadAsync;

@@ -146,12 +146,157 @@ static void VCamInstallPickerHookIfNeeded(id delegate) {
     os_unfair_lock_unlock(&gDelegateHookLock);
 }
 
+static NSMutableDictionary<NSString *, NSValue *> *gOriginalLegacyPhotoIMPs = nil;
+
+typedef void (*LegacyPhotoIMP)(id, SEL, AVCapturePhotoOutput *, CMSampleBufferRef, CMSampleBufferRef, AVCaptureResolvedPhotoSettings *, AVCaptureBracketedStillImageSettings *, NSError *);
+
+static void VCamHookedLegacyPhotoCallback(id self,
+                                          SEL _cmd,
+                                          AVCapturePhotoOutput *output,
+                                          CMSampleBufferRef photoSampleBuffer,
+                                          CMSampleBufferRef previewPhotoSampleBuffer,
+                                          AVCaptureResolvedPhotoSettings *resolvedSettings,
+                                          AVCaptureBracketedStillImageSettings *bracketSettings,
+                                          NSError *error) {
+    LegacyPhotoIMP origIMP = NULL;
+    Class cls = [self class];
+    os_unfair_lock_lock(&gDelegateHookLock);
+    while (cls && !origIMP) {
+        NSValue *val = gOriginalLegacyPhotoIMPs[NSStringFromClass(cls)];
+        if (val) {
+            origIMP = (LegacyPhotoIMP)[val pointerValue];
+            break;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+    if (!origIMP) return;
+
+    if ([[VCamEngine shared] isEnabled] && photoSampleBuffer) {
+        [[VCamEngine shared] incrementPhotoCount];
+        CMSampleBufferRef repPhoto = [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:photoSampleBuffer];
+        CMSampleBufferRef repPrev = previewPhotoSampleBuffer
+            ? [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:previewPhotoSampleBuffer]
+            : NULL;
+        if (repPhoto) {
+            CMSetAttachment(repPhoto, CFSTR("VCamStillImage"), kCFBooleanTrue, kCMAttachmentMode_ShouldNotPropagate);
+            origIMP(self, _cmd, output, repPhoto, repPrev ?: previewPhotoSampleBuffer, resolvedSettings, bracketSettings, error);
+            CFRelease(repPhoto);
+            if (repPrev) CFRelease(repPrev);
+            return;
+        }
+        if (repPrev) CFRelease(repPrev);
+    }
+    origIMP(self, _cmd, output, photoSampleBuffer, previewPhotoSampleBuffer, resolvedSettings, bracketSettings, error);
+}
+
+static void VCamInstallLegacyPhotoHookIfNeeded(id delegate) {
+    if (!delegate) return;
+    SEL sel = @selector(captureOutput:didFinishProcessingPhotoSampleBuffer:previewPhotoSampleBuffer:resolvedSettings:bracketSettings:error:);
+    if (![delegate respondsToSelector:sel]) return;
+
+    Class cls = [delegate class];
+    NSString *clsName = NSStringFromClass(cls);
+    if (!clsName) return;
+
+    os_unfair_lock_lock(&gDelegateHookLock);
+    if (!gOriginalLegacyPhotoIMPs) {
+        gOriginalLegacyPhotoIMPs = [NSMutableDictionary dictionary];
+    }
+    if (!gOriginalLegacyPhotoIMPs[clsName]) {
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            IMP orig = method_getImplementation(m);
+            if (orig != (IMP)VCamHookedLegacyPhotoCallback) {
+                gOriginalLegacyPhotoIMPs[clsName] = [NSValue valueWithPointer:(const void *)orig];
+                class_replaceMethod(cls, sel, (IMP)VCamHookedLegacyPhotoCallback, method_getTypeEncoding(m));
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gDelegateHookLock);
+}
+
+@interface VCamDelegateProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, weak) id<AVCaptureVideoDataOutputSampleBufferDelegate> target;
+@end
+
+@implementation VCamDelegateProxy
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    id<AVCaptureVideoDataOutputSampleBufferDelegate> tgt = self.target;
+    if (!tgt) return;
+    if ([[VCamEngine shared] isEnabled]) {
+        CMSampleBufferRef rep = [[VCamEngine shared] copyReplacedSampleBufferFromSampleBuffer:sampleBuffer];
+        if (rep) {
+            [tgt captureOutput:output didOutputSampleBuffer:rep fromConnection:connection];
+            CFRelease(rep);
+            return;
+        }
+    }
+    [tgt captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
+}
+- (void)captureOutput:(AVCaptureOutput *)output didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    id<AVCaptureVideoDataOutputSampleBufferDelegate> tgt = self.target;
+    if ([tgt respondsToSelector:@selector(captureOutput:didDropSampleBuffer:fromConnection:)]) {
+        [tgt captureOutput:output didDropSampleBuffer:sampleBuffer fromConnection:connection];
+    }
+}
+@end
+
+static const void *kVCamDelegateProxyKey = &kVCamDelegateProxyKey;
+
+static id<AVCaptureVideoDataOutputSampleBufferDelegate> VCamInstallDelegateHookIfNeeded(id delegate) {
+    if (!delegate) return nil;
+    SEL sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+    if (![delegate respondsToSelector:sel]) return delegate;
+
+    id target = delegate;
+    for (int hop = 0; hop < 4; hop++) {
+        Class cls = [target class];
+        if (class_getInstanceMethod(cls, sel)) {
+            break;
+        }
+        if ([target respondsToSelector:@selector(forwardingTargetForSelector:)]) {
+            id nextTarget = [target forwardingTargetForSelector:sel];
+            if (nextTarget && nextTarget != target) {
+                target = nextTarget;
+                continue;
+            }
+        }
+        break;
+    }
+
+    Class cls = [target class];
+    NSString *clsName = NSStringFromClass(cls);
+    Method m = clsName ? class_getInstanceMethod(cls, sel) : NULL;
+    if (m) {
+        os_unfair_lock_lock(&gDelegateHookLock);
+        if (!gOriginalSampleBufferIMPs) {
+            gOriginalSampleBufferIMPs = [NSMutableDictionary dictionary];
+        }
+        if (!gOriginalSampleBufferIMPs[clsName]) {
+            IMP orig = method_getImplementation(m);
+            if (orig != (IMP)VCamHookedDidOutputSampleBuffer) {
+                gOriginalSampleBufferIMPs[clsName] = [NSValue valueWithPointer:(const void *)orig];
+                class_replaceMethod(cls, sel, (IMP)VCamHookedDidOutputSampleBuffer, method_getTypeEncoding(m));
+            }
+        }
+        os_unfair_lock_unlock(&gDelegateHookLock);
+        return delegate;
+    }
+
+    // Fallback proxy wrapper for NSProxy / forwardInvocation: delegates
+    VCamDelegateProxy *proxy = [[VCamDelegateProxy alloc] init];
+    proxy.target = (id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate;
+    objc_setAssociatedObject(delegate, kVCamDelegateProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return proxy;
+}
+
 %hook AVCaptureVideoDataOutput
 
 - (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)sampleBufferDelegate
                           queue:(dispatch_queue_t)sampleBufferCallbackQueue {
-    VCamInstallDelegateHookIfNeeded(sampleBufferDelegate);
-    %orig;
+    id<AVCaptureVideoDataOutputSampleBufferDelegate> wrapped = VCamInstallDelegateHookIfNeeded(sampleBufferDelegate);
+    %orig(wrapped, sampleBufferCallbackQueue);
 }
 
 - (void)setVideoSettings:(NSDictionary<NSString *, id> *)videoSettings {
@@ -226,7 +371,13 @@ static const void *kVCamSyncedSampleKey = &kVCamSyncedSampleKey;
     for (AVCaptureOutput *out in self.outputs) {
         if ([out isKindOfClass:[AVCaptureVideoDataOutput class]]) {
             AVCaptureVideoDataOutput *vOut = (AVCaptureVideoDataOutput *)out;
-            VCamInstallDelegateHookIfNeeded(vOut.sampleBufferDelegate);
+            id<AVCaptureVideoDataOutputSampleBufferDelegate> origDel = vOut.sampleBufferDelegate;
+            if (origDel && ![origDel isKindOfClass:[VCamDelegateProxy class]]) {
+                id<AVCaptureVideoDataOutputSampleBufferDelegate> wrapped = VCamInstallDelegateHookIfNeeded(origDel);
+                if (wrapped && wrapped != origDel) {
+                    [vOut setSampleBufferDelegate:wrapped queue:vOut.sampleBufferCallbackQueue];
+                }
+            }
         }
     }
     %orig;
@@ -250,10 +401,48 @@ static const void *kVCamSyncedSampleKey = &kVCamSyncedSampleKey;
 static const void *kVCamPhotoPBKey = &kVCamPhotoPBKey;
 static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 
+%hook AVCapturePhotoOutput
+
+- (void)capturePhotoWithSettings:(AVCapturePhotoSettings *)settings delegate:(id<AVCapturePhotoCaptureDelegate>)delegate {
+    VCamInstallLegacyPhotoHookIfNeeded(delegate);
+    %orig;
+}
+
+%end
+
+%hook AVCaptureStillImageOutput
+
+- (void)captureStillImageAsynchronouslyFromConnection:(AVCaptureConnection *)connection
+                                    completionHandler:(void (^)(CMSampleBufferRef imageDataSampleBuffer, NSError *error))handler {
+    if (!handler) {
+        %orig;
+        return;
+    }
+    void (^wrapped)(CMSampleBufferRef, NSError *) = ^(CMSampleBufferRef buf, NSError *err) {
+        if (buf && [[VCamEngine shared] isEnabled]) {
+            [[VCamEngine shared] incrementPhotoCount];
+            CMSetAttachment(buf, CFSTR("VCamStillImage"), kCFBooleanTrue, kCMAttachmentMode_ShouldNotPropagate);
+        }
+        handler(buf, err);
+    };
+    %orig(connection, wrapped);
+}
+
++ (NSData *)jpegStillImageNSDataRepresentation:(CMSampleBufferRef)jpegSampleBuffer {
+    if ([[VCamEngine shared] isEnabled]) {
+        NSData *jpg = [[VCamEngine shared] currentJPEGDataWithQuality:0.95];
+        if (jpg) return jpg;
+    }
+    return %orig;
+}
+
+%end
+
 %hook AVCapturePhoto
 
 - (NSData *)fileDataRepresentation {
     if ([[VCamEngine shared] isEnabled]) {
+        [[VCamEngine shared] incrementPhotoCount];
         NSData *jpg = [[VCamEngine shared] currentJPEGDataWithQuality:0.95];
         if (jpg) return jpg;
     }
@@ -262,6 +451,7 @@ static const void *kVCamPhotoCGKey = &kVCamPhotoCGKey;
 
 - (NSData *)fileDataRepresentationWithCustomizer:(id)customizer {
     if ([[VCamEngine shared] isEnabled]) {
+        [[VCamEngine shared] incrementPhotoCount];
         NSData *jpg = [[VCamEngine shared] currentJPEGDataWithQuality:0.95];
         if (jpg) return jpg;
     }
@@ -511,6 +701,23 @@ static void VCamDarwinBadgeCallback(CFNotificationCenterRef center,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [[VCamOverlayManager shared] attachSpringBoardOverlayIfNeeded];
             });
+        } else {
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *note) {
+                for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                    if ([s isKindOfClass:[UIWindowScene class]]) {
+                        UIWindowScene *ws = (UIWindowScene *)s;
+                        for (UIWindow *w in ws.windows) {
+                            if (w.isKeyWindow && w.rootViewController) {
+                                [[VCamOverlayManager shared] attachToWindowIfNeeded:w];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }];
         }
     }
 }

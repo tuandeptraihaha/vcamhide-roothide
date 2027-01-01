@@ -309,10 +309,19 @@
     else if (cfg.mediaType == VCamMediaTypeVideo) typeStr = @"Video (Lặp)";
 
     NSString *scope = _isSpringBoard ? @"Global (Màn hình chính)" : (cfg.isFromGlobal ? @"Nguồn: Global" : @"Nguồn: App hiện tại");
-    _statusLabel.text = [NSString stringWithFormat:@"%@ | %@ | %@",
-                         cfg.enabled ? @"ĐANG BẬT" : @"ĐANG TẮT",
-                         typeStr,
-                         scope];
+    if (_isSpringBoard) {
+        _statusLabel.text = [NSString stringWithFormat:@"%@ | %@ | %@",
+                             cfg.enabled ? @"ĐANG BẬT" : @"ĐANG TẮT",
+                             typeStr,
+                             scope];
+    } else {
+        _statusLabel.text = [NSString stringWithFormat:@"%@ | %@ | %@\nFrames: %llu | Photos: %llu",
+                             cfg.enabled ? @"ĐANG BẬT" : @"ĐANG TẮT",
+                             typeStr,
+                             scope,
+                             [[VCamEngine shared] replacedFrameCount],
+                             [[VCamEngine shared] replacedPhotoCount]];
+    }
 
     [[VCamEngine shared] reloadConfig];
     __weak __typeof__(self) weakSelf = self;
